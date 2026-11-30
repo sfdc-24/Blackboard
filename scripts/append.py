@@ -8,8 +8,14 @@ Timestamp is stamped here in UTC.
 """
 import datetime
 import json
+import os
 import re
 import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import board_row
 import signature
@@ -24,6 +30,180 @@ TITLE = "Blackboard - Alpha DB"
 AUTHORITY_KEYS = ("v", "id", "from", "to", "pr", "verdict", "hold",
                   "clears", "supersedes",
                   "exact_head", "reviewed_head", "head", "merged_head", "new_head")
+
+# Shadow governance check. It runs after a row is valid and before the write.
+# The whole call, including identity, has this long to finish; anything still
+# running after that is abandoned and cannot hold the append.
+_SHADOW_TIMEOUT_S = 2.0
+_SHADOW_BODY_MAX = 16384
+_VERDICT_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
+# Access token of the runtime identity, then an ID token for GOV_CALLER_SA.
+# Tests retarget these two strings at a local stub. Nothing else may.
+_METADATA_TOKEN_URL = (
+    "http://metadata.google.internal/computeMetadata/v1/instance/"
+    "service-accounts/default/token"
+)
+_IAM_ID_TOKEN_PREFIX = (
+    "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/"
+)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so a bearer token is never forwarded to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _shadow_opener():
+    # Direct connection only. A proxy would see the bearer token.
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+
+def _budget(deadline):
+    remaining = deadline - time.monotonic()
+    # A zero or negative timeout is documented to mean "block forever".
+    if remaining <= 0.05:
+        raise TimeoutError("shadow check timed out")
+    return remaining
+
+
+def _open(req, timeout):
+    """Return (status, body). Never raises HTTPError. Does not follow redirects.
+
+    Error bodies are discarded unread: a referee can echo the bearer token.
+    """
+    opener = _shadow_opener()
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(_SHADOW_BODY_MAX + 1)
+            if len(raw) > _SHADOW_BODY_MAX:
+                raise ValueError("shadow response too large")
+            return resp.getcode(), raw
+    except urllib.error.HTTPError as exc:
+        fp = getattr(exc, "fp", None)
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        return exc.code, b""
+
+
+def _mint_id_token(audience, deadline):
+    """ID token for GOV_CALLER_SA, audience = the referee URL. Raises on failure.
+
+    Failure text is fixed and carries neither token. Callers log a verdict only.
+    """
+    account = os.environ.get("GOV_CALLER_SA", "").strip()
+    if not account:
+        raise RuntimeError("caller identity unavailable")
+    status, raw = _open(
+        urllib.request.Request(
+            _METADATA_TOKEN_URL,
+            headers={"Metadata-Flavor": "Google"},
+        ),
+        _budget(deadline),
+    )
+    if status != 200:
+        raise RuntimeError("metadata token unavailable")
+    access = json.loads(raw.decode("utf-8")).get("access_token")
+    if not isinstance(access, str) or not access.strip() or len(access) > _SHADOW_BODY_MAX:
+        raise RuntimeError("metadata token unavailable")
+    if any(ch.isspace() for ch in access):
+        raise RuntimeError("metadata token unavailable")
+    status, raw = _open(
+        urllib.request.Request(
+            _IAM_ID_TOKEN_PREFIX + urllib.parse.quote(account, safe="") + ":generateIdToken",
+            data=json.dumps({"audience": audience, "includeEmail": True}).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + access,
+            },
+        ),
+        _budget(deadline),
+    )
+    if status != 200:
+        raise RuntimeError("id token unavailable")
+    token = json.loads(raw.decode("utf-8")).get("token")
+    if (not isinstance(token, str) or token.count(".") != 2 or not token.strip()
+            or len(token) > _SHADOW_BODY_MAX or any(ch.isspace() for ch in token)):
+        raise RuntimeError("id token unavailable")
+    return token
+
+
+def _shadow_verdict(referee, source_tag, row_id, deadline):
+    token = _mint_id_token(referee, deadline)
+    body = json.dumps({
+        "agent": source_tag,
+        "action": "board_append",
+        "target": row_id,
+    }).encode("utf-8")
+    status, raw = _open(
+        urllib.request.Request(
+            referee + "/v1/shift",
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + token,
+            },
+        ),
+        _budget(deadline),
+    )
+    if status != 200:
+        return "unavailable"
+    parsed = json.loads(raw.decode("utf-8"))
+    verdict = parsed.get("verdict") if isinstance(parsed, dict) else None
+    if isinstance(verdict, str):
+        verdict = verdict.strip().lower()
+    if isinstance(verdict, str) and _VERDICT_RE.fullmatch(verdict):
+        return verdict
+    return "unavailable"
+
+
+def _shadow_ask(referee, source_tag, row_id):
+    """One verdict string. Returns within the timeout even if the network does not."""
+    deadline = time.monotonic() + _SHADOW_TIMEOUT_S
+    holder = []
+
+    def run():
+        try:
+            holder.append(_shadow_verdict(referee, source_tag, row_id, deadline))
+        except Exception:
+            holder.append("unavailable")
+
+    worker = threading.Thread(target=run, name="shadow-check", daemon=True)
+    worker.start()
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        worker.join(remaining)
+    verdict = holder[0] if holder else "unavailable"
+    if not _VERDICT_RE.fullmatch(verdict):
+        return "unavailable"
+    return verdict
+
+
+def _shadow_check(source_tag, row_id):
+    """Ask the referee in shadow mode. Never raises and never changes the append.
+
+    Unset or empty GOV_REFEREE_URL skips the call with no log line. Every other
+    outcome, including a failed token mint, is one verdict line on stderr.
+    """
+    try:
+        referee = os.environ.get("GOV_REFEREE_URL", "").strip().rstrip("/")
+        if not referee:
+            return
+        parsed = urllib.parse.urlparse(referee)
+        verdict = "unavailable"
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            verdict = _shadow_ask(referee, str(source_tag), str(row_id))
+        if not _VERDICT_RE.fullmatch(verdict):
+            verdict = "unavailable"
+        print("shadow-check verdict=%s" % verdict, file=sys.stderr)
+    except Exception:
+        return
 
 
 def _conflicting_keys(payload):
@@ -123,6 +303,10 @@ def main(require_sender_identity=False):
     if fitted["truncated"]:
         print("LONG PAYLOAD: %d chars -> truncated=1 (not stored)" % fitted["chars"])
     row[5] = payload
+    # Shadow only. A down referee, a slow one, a 500, or a mint failure logs a
+    # verdict and falls through. This call does not receive `row`, so it cannot
+    # rewrite the bytes that are about to be written.
+    _shadow_check(row[2], row[0])
     # tries=1 is deliberately explicit even though fetch() now enforces the same
     # rule for every append. The v1 bus does not dedup, and a googleusercontent
     # 404 on the redirect hop can be raised client-side AFTER the row has already
