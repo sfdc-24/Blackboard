@@ -72,22 +72,32 @@ def _open(req, timeout):
     """Return (status, body). Never raises HTTPError. Does not follow redirects.
 
     Error bodies are discarded unread: a referee can echo the bearer token.
+    HTTPError is itself the response, and that response is a temporary file.
+    Close the wrapper on the success path, the HTTP-error path, and any
+    exception in between. Closing only its fp leaves the wrapper unclosed:
+    on Windows the handle leaks, and the ResourceWarning is printed to stderr.
     """
     opener = _shadow_opener()
     try:
-        with opener.open(req, timeout=timeout) as resp:
+        resp = opener.open(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        # Entered only when open() itself failed with an HTTP status. The
+        # wrapper was never placed in a with-block above, so close it here
+        # without reading the body. A URLError or a timeout has no response;
+        # urllib already closed the socket it opened.
+        with exc:
+            return exc.code, b""
+    try:
+        with resp:
             raw = resp.read(_SHADOW_BODY_MAX + 1)
             if len(raw) > _SHADOW_BODY_MAX:
                 raise ValueError("shadow response too large")
             return resp.getcode(), raw
-    except urllib.error.HTTPError as exc:
-        fp = getattr(exc, "fp", None)
-        if fp is not None:
-            try:
-                fp.close()
-            except Exception:
-                pass
-        return exc.code, b""
+    except Exception:
+        # `with` closes on the way out. A second close is a no-op and covers
+        # an __enter__ that failed before __exit__ could run.
+        resp.close()
+        raise
 
 
 def _mint_id_token(audience, deadline):
