@@ -6,6 +6,7 @@ The JSON file is an object with keys: row_id, source_tag, target_surface,
 action_type, payload, category, project_tag, gist, subgist.
 Timestamp is stamped here in UTC.
 """
+import base64
 import datetime
 import json
 import os
@@ -32,10 +33,14 @@ AUTHORITY_KEYS = ("v", "id", "from", "to", "pr", "verdict", "hold",
                   "exact_head", "reviewed_head", "head", "merged_head", "new_head")
 
 # Shadow governance check. It runs after a row is valid and before the write.
-# The whole call, including identity, has this long to finish; anything still
-# running after that is abandoned and cannot hold the append.
+# The HTTP call has this long to finish. The identity token is not on that
+# clock: it is minted once per process and kept in memory until five minutes
+# before it expires (about an hour). A mint that does not finish inside the
+# same bound is abandoned. Either way, nothing here can hold the append.
 _SHADOW_TIMEOUT_S = 2.0
 _SHADOW_BODY_MAX = 16384
+_ID_TOKEN_LIFETIME_S = 3600.0
+_ID_TOKEN_REFRESH_EARLY_S = 300.0
 _VERDICT_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
 # Access token of the runtime identity, then an ID token for GOV_CALLER_SA.
 # Tests retarget these two strings at a local stub. Nothing else may.
@@ -46,6 +51,10 @@ _METADATA_TOKEN_URL = (
 _IAM_ID_TOKEN_PREFIX = (
     "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/"
 )
+# (account, audience) -> (token, monotonic expiry). Memory only. Never logged,
+# never written to disk. A stale entry is dropped on read.
+_id_token_cache = {}
+_id_token_lock = threading.Lock()
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -143,6 +152,98 @@ def _mint_id_token(audience, deadline):
     return token
 
 
+def _id_token_lifetime(token, now):
+    """Seconds the token may be cached. About an hour, sooner when exp says so.
+
+    exp is read only to bound the cache. It is not a check that the token is
+    genuine. An unreadable exp caches for one hour, and nothing is cached
+    longer than that. The token itself is never logged.
+    """
+    try:
+        part = token.split(".")[1]
+        payload = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        exp = payload.get("exp") if isinstance(payload, dict) else None
+        if isinstance(exp, (int, float)) and not isinstance(exp, bool):
+            span = float(exp) - float(now)
+            if span > _ID_TOKEN_LIFETIME_S:
+                return _ID_TOKEN_LIFETIME_S
+            if span > 0:
+                return span
+    except Exception:
+        pass
+    return _ID_TOKEN_LIFETIME_S
+
+
+def _cached_id_token(account, audience):
+    """The cached token, or None when it is missing or inside the refresh window."""
+    now = time.monotonic()
+    with _id_token_lock:
+        hit = _id_token_cache.get((account, audience))
+        if not hit:
+            return None
+        token, expires = hit
+        if now >= expires - _ID_TOKEN_REFRESH_EARLY_S:
+            _id_token_cache.pop((account, audience), None)
+            return None
+        return token
+
+
+def _cache_id_token(account, audience, token):
+    """Remember one token until five minutes before it expires. Memory only."""
+    lifetime = _id_token_lifetime(token, time.time())
+    # Inside the refresh window already: the next append must mint again.
+    if lifetime <= _ID_TOKEN_REFRESH_EARLY_S:
+        return
+    expires = time.monotonic() + lifetime
+    with _id_token_lock:
+        _id_token_cache[(account, audience)] = (token, expires)
+
+
+def _clear_id_token_cache():
+    with _id_token_lock:
+        _id_token_cache.clear()
+
+
+def _id_token_for_shadow(audience):
+    """Cached ID token for this referee, minting once on a miss.
+
+    A hit does not touch the network. A miss waits at most the shadow bound,
+    on its own clock, and stores the token only when that mint finishes.
+    None when there is nothing usable. The token is never printed.
+    """
+    try:
+        if not _referee_is_https(audience):
+            return None
+        account = os.environ.get("GOV_CALLER_SA", "").strip()
+        if not account:
+            return None
+        cached = _cached_id_token(account, audience)
+        if cached:
+            return cached
+        deadline = time.monotonic() + _SHADOW_TIMEOUT_S
+        holder = []
+
+        def run():
+            try:
+                holder.append(_mint_id_token(audience, deadline))
+            except Exception:
+                holder.append(None)
+
+        worker = threading.Thread(target=run, name="shadow-mint", daemon=True)
+        worker.start()
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            worker.join(remaining)
+        # Still running means the mint blew the bound. Do not keep the result
+        # if it arrives later, and do not make the append wait for it.
+        if worker.is_alive() or not holder or not holder[0]:
+            return None
+        _cache_id_token(account, audience, holder[0])
+        return holder[0]
+    except Exception:
+        return None
+
+
 def _referee_is_https(referee):
     """True only for an https URL with a host.
 
@@ -153,10 +254,10 @@ def _referee_is_https(referee):
     return parsed.scheme.lower() == "https" and bool(parsed.netloc)
 
 
-def _shadow_verdict(referee, source_tag, row_id, deadline):
+def _shadow_post(referee, source_tag, row_id, deadline, token):
+    """POST the shadow check. The deadline covers this call and nothing else."""
     if not _referee_is_https(referee):
         raise RuntimeError("referee url refused")
-    token = _mint_id_token(referee, deadline)
     body = json.dumps({
         "agent": source_tag,
         "action": "board_append",
@@ -186,13 +287,23 @@ def _shadow_verdict(referee, source_tag, row_id, deadline):
 
 
 def _shadow_ask(referee, source_tag, row_id):
-    """One verdict string. Returns within the timeout even if the network does not."""
+    """One verdict string. The HTTP call returns within the timeout.
+
+    The token is resolved first, on its own clock, so a mint does not shrink
+    the HTTP budget. A slow mint is abandoned at that same bound and the
+    verdict is unavailable; the append is not held past it.
+    """
+    if not _referee_is_https(referee):
+        raise RuntimeError("referee url refused")
+    token = _id_token_for_shadow(referee)
+    if not token:
+        return "unavailable"
     deadline = time.monotonic() + _SHADOW_TIMEOUT_S
     holder = []
 
     def run():
         try:
-            holder.append(_shadow_verdict(referee, source_tag, row_id, deadline))
+            holder.append(_shadow_post(referee, source_tag, row_id, deadline, token))
         except Exception:
             holder.append("unavailable")
 
@@ -213,8 +324,11 @@ def _shadow_check(source_tag, row_id):
     Unset or empty GOV_REFEREE_URL skips the call with no log line. A URL whose
     scheme is not https is refused before a token is minted and before any
     network call; that refusal is one line, shadow-check verdict=skipped.
-    Every other outcome, including a failed token mint, is one verdict line
-    on stderr.
+    The ID token is cached in memory for its lifetime, about an hour, and
+    refreshed five minutes early. It is never printed or written to disk.
+    The 2s cap covers only the HTTP call. A mint that overruns that bound is
+    dropped. Every other outcome, including a failed token mint, is one
+    verdict line on stderr.
     """
     try:
         referee = os.environ.get("GOV_REFEREE_URL", "").strip().rstrip("/")

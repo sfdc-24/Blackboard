@@ -8,15 +8,21 @@ a run that skips the call, and must not print the bearer token.
 A referee URL whose scheme is not https is refused before a token is minted
 and before any call is made. The append still succeeds.
 
+The ID token is minted once per process and kept in memory until five minutes
+before it expires. The 2s cap covers the HTTP call. A mint that sleeps past
+that bound must not hold the append.
+
 The clock is frozen so two runs stamp the same timestamp. The only way the
 written bytes can differ is if the check changes them.
 
 No network. The referee, the metadata server, and the identity endpoint are
 one local stub. The referee URL under test is https; the stub speaks http,
 and the test double rewrites only that local call after the scheme check.
+This file does not shell out to gcloud, so it does not need a Windows shim.
 
 Run: python3 tests/test_append_shadow.py
 """
+import base64
 import datetime
 import io
 import json
@@ -113,6 +119,8 @@ class _Stub(BaseHTTPRequestHandler):
         body = self._read()
         self._note(body)
         if self.path.split("?", 1)[0].endswith("/token"):
+            if self.server.mode == "slow-mint":
+                time.sleep(SLOW_SECONDS)
             self._reply(200, json.dumps({
                 "access_token": ACCESS_TOKEN,
                 "expires_in": 3600,
@@ -180,6 +188,7 @@ class ShadowAppend(unittest.TestCase):
         self._meta = append_mod._METADATA_TOKEN_URL
         self._iam = append_mod._IAM_ID_TOKEN_PREFIX
         self._open = append_mod._open
+        append_mod._clear_id_token_cache()
 
     def tearDown(self):
         append_mod.datetime = self._datetime
@@ -190,6 +199,7 @@ class ShadowAppend(unittest.TestCase):
         append_mod._METADATA_TOKEN_URL = self._meta
         append_mod._IAM_ID_TOKEN_PREFIX = self._iam
         append_mod._open = self._open
+        append_mod._clear_id_token_cache()
         sys.argv = self._argv
         for key, value in self._env.items():
             if value is None:
@@ -199,9 +209,10 @@ class ShadowAppend(unittest.TestCase):
         os.unlink(self.row_path)
         self.spill.cleanup()
 
-    def exercise(self, mode):
+    def exercise(self, mode, calls=1):
+        append_mod._clear_id_token_cache()
         server = _Server(_Stub)
-        server.mode = "500" if mode == "500" else ("slow" if mode == "slow" else "ok")
+        server.mode = mode if mode in ("500", "slow", "slow-mint") else "ok"
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.assertTrue(server.ready.wait(2), "stub did not start")
@@ -214,7 +225,7 @@ class ShadowAppend(unittest.TestCase):
         referee = None
         if mode == "down":
             referee = "https://127.0.0.1:%d" % held.getsockname()[1]
-        elif mode in ("slow", "500"):
+        elif mode in ("slow", "500", "ok", "slow-mint"):
             referee = "https://%s:%d" % (host, port)
         elif mode == "cleartext":
             referee = "http://127.0.0.1:%d" % held.getsockname()[1]
@@ -259,7 +270,8 @@ class ShadowAppend(unittest.TestCase):
         started = time.monotonic()
         try:
             with redirect_stdout(out), redirect_stderr(err):
-                append_mod.main()
+                for _ in range(calls):
+                    append_mod.main()
             elapsed = time.monotonic() - started
         finally:
             append_mod._open = real_open
@@ -295,6 +307,14 @@ class ShadowAppend(unittest.TestCase):
         if got.referee:
             self.assertNotIn(got.referee.encode("utf-8"), blob)
         self.assertEqual(b"shadow-check verdict=unavailable\n", got.stderr)
+        self.assert_token_not_on_disk()
+
+    def assert_token_not_on_disk(self):
+        for path in Path(self.spill.name).rglob("*"):
+            if path.is_file():
+                data = path.read_bytes()
+                self.assertNotIn(ID_TOKEN.encode("utf-8"), data)
+                self.assertNotIn(ACCESS_TOKEN.encode("utf-8"), data)
 
     def test_down_referee_matches_a_skipped_call(self):
         skipped = self.exercise(None)
@@ -358,6 +378,83 @@ class ShadowAppend(unittest.TestCase):
         self.assertEqual(b"shadow-check verdict=skipped\n", got.stderr)
         self.assertNotIn(ID_TOKEN.encode("utf-8"), got.stdout + got.stderr + got.body)
         self.assertNotIn(ACCESS_TOKEN.encode("utf-8"), got.stdout + got.stderr + got.body)
+        self.assert_token_not_on_disk()
+
+    def test_token_minted_once_across_two_appends(self):
+        skipped = self.exercise(None)
+        got = self.exercise("ok", calls=2)
+        self.assertEqual(skipped.body, got.body)
+        self.assertEqual(skipped.row, got.row)
+        minted = [hit for hit in got.seen if hit["path"].endswith(":generateIdToken")]
+        meta = [hit for hit in got.seen if hit["path"].endswith("/token")]
+        shifts = [hit for hit in got.seen if hit["path"] == "/v1/shift"]
+        self.assertEqual(1, len(minted))
+        self.assertEqual(1, len(meta))
+        self.assertEqual(2, len(shifts))
+        self.assertEqual("Bearer " + ID_TOKEN, shifts[0]["authorization"])
+        self.assertEqual(shifts[0]["authorization"], shifts[1]["authorization"])
+        self.assertEqual(b"shadow-check verdict=allow\n" * 2, got.stderr)
+        blob = got.stdout + got.stderr + got.body + got.row
+        self.assertNotIn(ID_TOKEN.encode("utf-8"), blob)
+        self.assertNotIn(ACCESS_TOKEN.encode("utf-8"), blob)
+        self.assert_token_not_on_disk()
+        self.assertLess(got.elapsed, MAX_ELAPSED)
+
+    def test_slow_mint_does_not_delay_the_append_past_the_cap(self):
+        skipped = self.exercise(None)
+        got = self.exercise("slow-mint")
+        self.assert_unchanged(skipped, got)
+        self.assertGreaterEqual(got.elapsed, 1.0)
+        self.assertLess(got.elapsed, MAX_ELAPSED)
+        self.assertLess(got.elapsed, SLOW_SECONDS)
+        self.assertFalse(any(hit["path"] == "/v1/shift" for hit in got.seen))
+        self.assertTrue(any(hit["path"].endswith("/token") for hit in got.seen))
+
+    def test_cached_token_refreshes_five_minutes_early(self):
+        account, audience = "caller@example.com", "https://referee.example/check"
+        append_mod._cache_id_token(account, audience, ID_TOKEN)
+        key = (account, audience)
+        self.assertEqual(ID_TOKEN, append_mod._cached_id_token(account, audience))
+        _token, expires = append_mod._id_token_cache[key]
+        self.assertAlmostEqual(
+            append_mod._ID_TOKEN_LIFETIME_S, expires - time.monotonic(), delta=2.0)
+        # Inside the five-minute window the entry is dropped and the next
+        # append must mint again.
+        append_mod._id_token_cache[key] = (
+            ID_TOKEN, time.monotonic() + append_mod._ID_TOKEN_REFRESH_EARLY_S - 1)
+        self.assertIsNone(append_mod._cached_id_token(account, audience))
+        self.assertNotIn(key, append_mod._id_token_cache)
+        # Just outside that window it is still the cached token.
+        append_mod._cache_id_token(account, audience, ID_TOKEN)
+        append_mod._id_token_cache[key] = (
+            ID_TOKEN, time.monotonic() + append_mod._ID_TOKEN_REFRESH_EARLY_S + 5)
+        self.assertEqual(ID_TOKEN, append_mod._cached_id_token(account, audience))
+        # A token that already expires inside the window is not stored.
+        soon = _token_expiring_in(4 * 60)
+        append_mod._clear_id_token_cache()
+        append_mod._cache_id_token(account, audience, soon)
+        self.assertNotIn(key, append_mod._id_token_cache)
+        # exp sooner than an hour bounds the cache; a missing exp is an hour.
+        half_hour = _token_expiring_in(30 * 60)
+        append_mod._cache_id_token(account, audience, half_hour)
+        _stored, half_expires = append_mod._id_token_cache[key]
+        self.assertAlmostEqual(30 * 60, half_expires - time.monotonic(), delta=2.0)
+        self.assertEqual(half_hour, append_mod._cached_id_token(account, audience))
+        self.assertEqual(
+            append_mod._ID_TOKEN_LIFETIME_S,
+            append_mod._id_token_lifetime(ID_TOKEN, time.time()))
+        self.assertEqual(
+            append_mod._ID_TOKEN_LIFETIME_S,
+            append_mod._id_token_lifetime(_token_expiring_in(3 * 3600), time.time()))
+
+
+def _token_expiring_in(seconds):
+    """A shaped stand-in token whose exp is `seconds` from now. Not a credential."""
+    def enc(raw):
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    payload = enc(json.dumps({"exp": time.time() + seconds}).encode("utf-8"))
+    header = enc(b'{"alg":"none"}')
+    return "%s.%s.sig" % (header, payload)
 
 
 if __name__ == "__main__":
