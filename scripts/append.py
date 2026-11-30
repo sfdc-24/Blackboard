@@ -6,10 +6,17 @@ The JSON file is an object with keys: row_id, source_tag, target_surface,
 action_type, payload, category, project_tag, gist, subgist.
 Timestamp is stamped here in UTC.
 """
+import base64
 import datetime
 import json
+import os
 import re
 import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import board_row
 import signature
@@ -24,6 +31,319 @@ TITLE = "Blackboard - Alpha DB"
 AUTHORITY_KEYS = ("v", "id", "from", "to", "pr", "verdict", "hold",
                   "clears", "supersedes",
                   "exact_head", "reviewed_head", "head", "merged_head", "new_head")
+
+# Shadow governance check. It runs after a row is valid and before the write.
+# The HTTP call has this long to finish. The identity token is not on that
+# clock: it is minted once per process and kept in memory until five minutes
+# before it expires (about an hour). A mint that does not finish inside the
+# same bound is abandoned. Either way, nothing here can hold the append.
+_SHADOW_TIMEOUT_S = 2.0
+_SHADOW_BODY_MAX = 16384
+_ID_TOKEN_LIFETIME_S = 3600.0
+_ID_TOKEN_REFRESH_EARLY_S = 300.0
+_VERDICT_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
+# Access token of the runtime identity, then an ID token for GOV_CALLER_SA.
+# Tests retarget these two strings at a local stub. Nothing else may.
+_METADATA_TOKEN_URL = (
+    "http://metadata.google.internal/computeMetadata/v1/instance/"
+    "service-accounts/default/token"
+)
+_IAM_ID_TOKEN_PREFIX = (
+    "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/"
+)
+# (account, audience) -> (token, monotonic expiry). Memory only. Never logged,
+# never written to disk. A stale entry is dropped on read.
+_id_token_cache = {}
+_id_token_lock = threading.Lock()
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so a bearer token is never forwarded to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _shadow_opener():
+    # Direct connection only. A proxy would see the bearer token.
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+
+def _budget(deadline):
+    remaining = deadline - time.monotonic()
+    # A zero or negative timeout is documented to mean "block forever".
+    if remaining <= 0.05:
+        raise TimeoutError("shadow check timed out")
+    return remaining
+
+
+def _open(req, timeout):
+    """Return (status, body). Never raises HTTPError. Does not follow redirects.
+
+    Error bodies are discarded unread: a referee can echo the bearer token.
+    HTTPError is itself the response, and that response is a temporary file.
+    Close the wrapper on the success path, the HTTP-error path, and any
+    exception in between. Closing only its fp leaves the wrapper unclosed:
+    on Windows the handle leaks, and the ResourceWarning is printed to stderr.
+    """
+    opener = _shadow_opener()
+    try:
+        resp = opener.open(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        # Entered only when open() itself failed with an HTTP status. The
+        # wrapper was never placed in a with-block above, so close it here
+        # without reading the body. A URLError or a timeout has no response;
+        # urllib already closed the socket it opened.
+        with exc:
+            return exc.code, b""
+    try:
+        with resp:
+            raw = resp.read(_SHADOW_BODY_MAX + 1)
+            if len(raw) > _SHADOW_BODY_MAX:
+                raise ValueError("shadow response too large")
+            return resp.getcode(), raw
+    except Exception:
+        # `with` closes on the way out. A second close is a no-op and covers
+        # an __enter__ that failed before __exit__ could run.
+        resp.close()
+        raise
+
+
+def _mint_id_token(audience, deadline):
+    """ID token for GOV_CALLER_SA, audience = the referee URL. Raises on failure.
+
+    Failure text is fixed and carries neither token. Callers log a verdict only.
+    """
+    account = os.environ.get("GOV_CALLER_SA", "").strip()
+    if not account:
+        raise RuntimeError("caller identity unavailable")
+    status, raw = _open(
+        urllib.request.Request(
+            _METADATA_TOKEN_URL,
+            headers={"Metadata-Flavor": "Google"},
+        ),
+        _budget(deadline),
+    )
+    if status != 200:
+        raise RuntimeError("metadata token unavailable")
+    access = json.loads(raw.decode("utf-8")).get("access_token")
+    if not isinstance(access, str) or not access.strip() or len(access) > _SHADOW_BODY_MAX:
+        raise RuntimeError("metadata token unavailable")
+    if any(ch.isspace() for ch in access):
+        raise RuntimeError("metadata token unavailable")
+    status, raw = _open(
+        urllib.request.Request(
+            _IAM_ID_TOKEN_PREFIX + urllib.parse.quote(account, safe="") + ":generateIdToken",
+            data=json.dumps({"audience": audience, "includeEmail": True}).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + access,
+            },
+        ),
+        _budget(deadline),
+    )
+    if status != 200:
+        raise RuntimeError("id token unavailable")
+    token = json.loads(raw.decode("utf-8")).get("token")
+    if (not isinstance(token, str) or token.count(".") != 2 or not token.strip()
+            or len(token) > _SHADOW_BODY_MAX or any(ch.isspace() for ch in token)):
+        raise RuntimeError("id token unavailable")
+    return token
+
+
+def _id_token_lifetime(token, now):
+    """Seconds the token may be cached. About an hour, sooner when exp says so.
+
+    exp is read only to bound the cache. It is not a check that the token is
+    genuine. An unreadable exp caches for one hour, and nothing is cached
+    longer than that. The token itself is never logged.
+    """
+    try:
+        part = token.split(".")[1]
+        payload = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        exp = payload.get("exp") if isinstance(payload, dict) else None
+        if isinstance(exp, (int, float)) and not isinstance(exp, bool):
+            span = float(exp) - float(now)
+            if span > _ID_TOKEN_LIFETIME_S:
+                return _ID_TOKEN_LIFETIME_S
+            if span > 0:
+                return span
+    except Exception:
+        pass
+    return _ID_TOKEN_LIFETIME_S
+
+
+def _cached_id_token(account, audience):
+    """The cached token, or None when it is missing or inside the refresh window."""
+    now = time.monotonic()
+    with _id_token_lock:
+        hit = _id_token_cache.get((account, audience))
+        if not hit:
+            return None
+        token, expires = hit
+        if now >= expires - _ID_TOKEN_REFRESH_EARLY_S:
+            _id_token_cache.pop((account, audience), None)
+            return None
+        return token
+
+
+def _cache_id_token(account, audience, token):
+    """Remember one token until five minutes before it expires. Memory only."""
+    lifetime = _id_token_lifetime(token, time.time())
+    # Inside the refresh window already: the next append must mint again.
+    if lifetime <= _ID_TOKEN_REFRESH_EARLY_S:
+        return
+    expires = time.monotonic() + lifetime
+    with _id_token_lock:
+        _id_token_cache[(account, audience)] = (token, expires)
+
+
+def _clear_id_token_cache():
+    with _id_token_lock:
+        _id_token_cache.clear()
+
+
+def _id_token_for_shadow(audience):
+    """Cached ID token for this referee, minting once on a miss.
+
+    A hit does not touch the network. A miss waits at most the shadow bound,
+    on its own clock, and stores the token only when that mint finishes.
+    None when there is nothing usable. The token is never printed.
+    """
+    try:
+        if not _referee_is_https(audience):
+            return None
+        account = os.environ.get("GOV_CALLER_SA", "").strip()
+        if not account:
+            return None
+        cached = _cached_id_token(account, audience)
+        if cached:
+            return cached
+        deadline = time.monotonic() + _SHADOW_TIMEOUT_S
+        holder = []
+
+        def run():
+            try:
+                holder.append(_mint_id_token(audience, deadline))
+            except Exception:
+                holder.append(None)
+
+        worker = threading.Thread(target=run, name="shadow-mint", daemon=True)
+        worker.start()
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            worker.join(remaining)
+        # Still running means the mint blew the bound. Do not keep the result
+        # if it arrives later, and do not make the append wait for it.
+        if worker.is_alive() or not holder or not holder[0]:
+            return None
+        _cache_id_token(account, audience, holder[0])
+        return holder[0]
+    except Exception:
+        return None
+
+
+def _referee_is_https(referee):
+    """True only for an https URL with a host.
+
+    Checked before a token is minted and before any network call. A cleartext
+    scheme must never get past this.
+    """
+    parsed = urllib.parse.urlparse(referee)
+    return parsed.scheme.lower() == "https" and bool(parsed.netloc)
+
+
+def _shadow_post(referee, source_tag, row_id, deadline, token):
+    """POST the shadow check. The deadline covers this call and nothing else."""
+    if not _referee_is_https(referee):
+        raise RuntimeError("referee url refused")
+    body = json.dumps({
+        "agent": source_tag,
+        "action": "board_append",
+        "target": row_id,
+    }).encode("utf-8")
+    status, raw = _open(
+        urllib.request.Request(
+            referee + "/v1/shift",
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + token,
+            },
+        ),
+        _budget(deadline),
+    )
+    if status != 200:
+        return "unavailable"
+    parsed = json.loads(raw.decode("utf-8"))
+    verdict = parsed.get("verdict") if isinstance(parsed, dict) else None
+    if isinstance(verdict, str):
+        verdict = verdict.strip().lower()
+    if isinstance(verdict, str) and _VERDICT_RE.fullmatch(verdict):
+        return verdict
+    return "unavailable"
+
+
+def _shadow_ask(referee, source_tag, row_id):
+    """One verdict string. The HTTP call returns within the timeout.
+
+    The token is resolved first, on its own clock, so a mint does not shrink
+    the HTTP budget. A slow mint is abandoned at that same bound and the
+    verdict is unavailable; the append is not held past it.
+    """
+    if not _referee_is_https(referee):
+        raise RuntimeError("referee url refused")
+    token = _id_token_for_shadow(referee)
+    if not token:
+        return "unavailable"
+    deadline = time.monotonic() + _SHADOW_TIMEOUT_S
+    holder = []
+
+    def run():
+        try:
+            holder.append(_shadow_post(referee, source_tag, row_id, deadline, token))
+        except Exception:
+            holder.append("unavailable")
+
+    worker = threading.Thread(target=run, name="shadow-check", daemon=True)
+    worker.start()
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        worker.join(remaining)
+    verdict = holder[0] if holder else "unavailable"
+    if not _VERDICT_RE.fullmatch(verdict):
+        return "unavailable"
+    return verdict
+
+
+def _shadow_check(source_tag, row_id):
+    """Ask the referee in shadow mode. Never raises and never changes the append.
+
+    Unset or empty GOV_REFEREE_URL skips the call with no log line. A URL whose
+    scheme is not https is refused before a token is minted and before any
+    network call; that refusal is one line, shadow-check verdict=skipped.
+    The ID token is cached in memory for its lifetime, about an hour, and
+    refreshed five minutes early. It is never printed or written to disk.
+    The 2s cap covers only the HTTP call. A mint that overruns that bound is
+    dropped. Every other outcome, including a failed token mint, is one
+    verdict line on stderr.
+    """
+    try:
+        referee = os.environ.get("GOV_REFEREE_URL", "").strip().rstrip("/")
+        if not referee:
+            return
+        # Refuse first. _shadow_ask is what mints a token and opens a connection.
+        if not _referee_is_https(referee):
+            print("shadow-check verdict=skipped", file=sys.stderr)
+            return
+        verdict = _shadow_ask(referee, str(source_tag), str(row_id))
+        if not _VERDICT_RE.fullmatch(verdict):
+            verdict = "unavailable"
+        print("shadow-check verdict=%s" % verdict, file=sys.stderr)
+    except Exception:
+        return
 
 
 def _conflicting_keys(payload):
@@ -123,6 +443,11 @@ def main(require_sender_identity=False):
     if fitted["truncated"]:
         print("LONG PAYLOAD: %d chars -> truncated=1 (not stored)" % fitted["chars"])
     row[5] = payload
+    # Shadow only. A referee URL that is not https is skipped. A down referee,
+    # a slow one, a 500, or a mint failure logs a verdict and falls through.
+    # This call does not receive `row`, so it cannot rewrite the bytes that
+    # are about to be written.
+    _shadow_check(row[2], row[0])
     # tries=1 is deliberately explicit even though fetch() now enforces the same
     # rule for every append. The v1 bus does not dedup, and a googleusercontent
     # 404 on the redirect hop can be raised client-side AFTER the row has already
