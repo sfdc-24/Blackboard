@@ -8,6 +8,7 @@ Timestamp is stamped here in UTC.
 """
 import base64
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -45,6 +46,9 @@ _SHADOW_BODY_MAX = 16384
 _ID_TOKEN_LIFETIME_S = 3600.0
 _ID_TOKEN_REFRESH_EARLY_S = 300.0
 _VERDICT_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
+# The referee accepts a payload hash only in this shape. Anything else is refused
+# before a mint and before a post.
+_PAYLOAD_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 # Client.shift defaults. request.agent is the caller the referee maps this
 # token to, not the row's source_tag. A blank GOV_CALLER_AGENT keeps the default.
 _DEFAULT_CALLER_AGENT = "board-append"
@@ -272,22 +276,53 @@ def _shadow_caller_agent():
     return agent or _DEFAULT_CALLER_AGENT
 
 
-def _shadow_post(referee, source_tag, row_id, deadline, token):
+def _row_payload_sha256(payload):
+    """64 lowercase hex sha256 of the row payload encoded as UTF-8."""
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _payload_sha256_accepted(value):
+    """True only for exactly 64 lowercase hex characters."""
+    return isinstance(value, str) and _PAYLOAD_SHA256_RE.fullmatch(value) is not None
+
+
+def _shadow_context(source_tag):
+    """The request context.
+
+    sender_tag_matches_instance is present only when GOV_INSTANCE_TAG is set
+    and not blank. It is true only when that value equals the row's source_tag
+    exactly. Unset or blank leaves the key out, so context is an empty object.
+    """
+    tag = os.environ.get("GOV_INSTANCE_TAG")
+    if tag is None or tag.strip() == "":
+        return {}
+    return {"sender_tag_matches_instance": tag == source_tag}
+
+
+def _shadow_request(source_tag, row_id, payload_sha256):
+    """The referee request. Exactly these five keys, and no others."""
+    return {
+        "agent": _shadow_caller_agent(),
+        "action": "append_board_row",
+        "target": str(row_id),
+        "payload_sha256": payload_sha256,
+        "context": _shadow_context(source_tag),
+    }
+
+
+def _shadow_post(referee, source_tag, row_id, deadline, token, payload_sha256):
     """POST the shadow check. The deadline covers this call and nothing else.
 
-    The body is the Client.shift shape: {"request", "room", "epoch"}. The row's
-    source_tag rides in request.context. Both the in-process check and the
-    gcloud child call this, so both send the same body.
+    Client.shift posts {"request", "room", "epoch"}. The request object is
+    exactly agent, action, target, payload_sha256, and context. action is
+    append_board_row and target is the row id. payload_sha256 is the hash the
+    parent computed. Both the in-process check and the gcloud child call this,
+    so both send the same body.
     """
     if not _referee_is_https(referee):
         raise RuntimeError("referee url refused")
     body = json.dumps({
-        "request": {
-            "agent": _shadow_caller_agent(),
-            "action": "board_append",
-            "target": {"row_id": row_id},
-            "context": {"source_tag": source_tag},
-        },
+        "request": _shadow_request(source_tag, row_id, payload_sha256),
         "room": _SHADOW_ROOM,
         "epoch": _SHADOW_EPOCH,
     }).encode("utf-8")
@@ -314,7 +349,7 @@ def _shadow_post(referee, source_tag, row_id, deadline, token):
     return "unavailable"
 
 
-def _shadow_ask(referee, source_tag, row_id):
+def _shadow_ask(referee, source_tag, row_id, payload_sha256):
     """One verdict string. The HTTP call returns within the timeout.
 
     The token is resolved first, on its own clock, so a mint does not shrink
@@ -331,7 +366,8 @@ def _shadow_ask(referee, source_tag, row_id):
 
     def run():
         try:
-            holder.append(_shadow_post(referee, source_tag, row_id, deadline, token))
+            holder.append(_shadow_post(
+                referee, source_tag, row_id, deadline, token, payload_sha256))
         except Exception:
             holder.append("unavailable")
 
@@ -346,7 +382,7 @@ def _shadow_ask(referee, source_tag, row_id):
     return verdict
 
 
-def _shadow_check(source_tag, row_id):
+def _shadow_check(source_tag, row_id, payload):
     """Ask the referee in shadow mode. Never raises and never changes the append.
 
     Unset or empty GOV_REFEREE_URL skips the call with no log line. A URL whose
@@ -366,7 +402,8 @@ def _shadow_check(source_tag, row_id):
         if not _referee_is_https(referee):
             print("shadow-check verdict=skipped", file=sys.stderr)
             return
-        verdict = _shadow_ask(referee, str(source_tag), str(row_id))
+        verdict = _shadow_ask(
+            referee, str(source_tag), str(row_id), _row_payload_sha256(payload))
         if not _VERDICT_RE.fullmatch(verdict):
             verdict = "unavailable"
         print("shadow-check verdict=%s" % verdict, file=sys.stderr)
@@ -529,11 +566,13 @@ def _mint_shadow_token(referee):
         return None
 
 
-def _prepare_gcloud_shadow(source_tag, row_id):
+def _prepare_gcloud_shadow(source_tag, row_id, payload):
     """The child request, or None. Does not mint and does not spawn.
 
     Unset GOV_REFEREE_URL skips with no log line, matching the in-process
     check. A URL that is not https is refused before any child exists.
+    The payload hash is computed here, in this process, and rides in the
+    child's JSON. The child does not hash the payload itself.
     """
     try:
         referee = os.environ.get("GOV_REFEREE_URL", "").strip().rstrip("/")
@@ -546,6 +585,7 @@ def _prepare_gcloud_shadow(source_tag, row_id):
             "referee": referee,
             "source_tag": str(source_tag),
             "row_id": str(row_id),
+            "payload_sha256": _row_payload_sha256(payload),
         }
     except Exception:
         return None
@@ -699,10 +739,13 @@ def _spawn_shadow_child(request):
 def _shadow_child_main():
     """Read one shadow request from stdin, mint, call, exit.
 
-    The https guard runs before either mint. Nothing is printed: the token
-    must not reach stdout, stderr, or a file, and the parent has already
-    moved on. The single-flight lock is released on the way out, and only
-    when this child still owns it.
+    The https guard runs before either mint. A payload_sha256 that is not
+    exactly 64 lowercase hex characters is refused before a mint and before
+    a post: nothing is spawned, nothing is posted, and the refusal is one
+    line on stderr. Otherwise nothing is printed. The token must not reach
+    stdout, stderr, or a file, and the parent has already moved on. The
+    single-flight lock is released on the way out, and only when this child
+    still owns it.
     """
     nonce = None
     try:
@@ -715,6 +758,10 @@ def _shadow_child_main():
             if isinstance(candidate, str):
                 nonce = candidate
         if not isinstance(req, dict):
+            return
+        payload_sha256 = req.get("payload_sha256")
+        if not _payload_sha256_accepted(payload_sha256):
+            print("shadow-check refused payload_sha256", file=sys.stderr)
             return
         referee = req.get("referee")
         source_tag = req.get("source_tag")
@@ -729,7 +776,7 @@ def _shadow_child_main():
         if not token:
             return
         deadline = time.monotonic() + _SHADOW_TIMEOUT_S
-        _shadow_post(referee, source_tag, row_id, deadline, token)
+        _shadow_post(referee, source_tag, row_id, deadline, token, payload_sha256)
     except Exception:
         return
     finally:
@@ -868,9 +915,9 @@ def main(require_sender_identity=False):
     # in-process check and nothing else: no child.
     gcloud_shadow = None
     if _gcloud_caller_requested():
-        gcloud_shadow = _prepare_gcloud_shadow(row[2], row[0])
+        gcloud_shadow = _prepare_gcloud_shadow(row[2], row[0], row[5])
     else:
-        _shadow_check(row[2], row[0])
+        _shadow_check(row[2], row[0], row[5])
     # tries=1 is deliberately explicit even though fetch() now enforces the same
     # rule for every append. The v1 bus does not dedup, and a googleusercontent
     # 404 on the redirect hop can be raised client-side AFTER the row has already

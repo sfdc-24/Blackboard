@@ -18,6 +18,7 @@ stand-in token to stdout only.
 
 Run: python3 tests/test_append_gcloud_shadow.py
 """
+import hashlib
 import io
 import json
 import logging
@@ -110,7 +111,8 @@ class _GcloudAppend(unittest.TestCase):
         self._env = {
             key: os.environ.get(key)
             for key in (
-                "GOV_CALLER_GCLOUD", "GOV_CALLER_SA", "GOV_REFEREE_URL",
+                "GOV_CALLER_GCLOUD", "GOV_CALLER_SA", "GOV_CALLER_AGENT",
+                "GOV_INSTANCE_TAG", "GOV_REFEREE_URL",
                 "BOARD_SPILL_URI", "FAKE_GCLOUD_DIR", "PATH",
             )
         }
@@ -131,6 +133,8 @@ class _GcloudAppend(unittest.TestCase):
         os.environ["FAKE_GCLOUD_DIR"] = str(self.record)
         os.environ["PATH"] = str(self.bin_dir) + os.pathsep + os.environ.get("PATH", "")
         os.environ["GOV_CALLER_SA"] = CALLER
+        os.environ.pop("GOV_CALLER_AGENT", None)
+        os.environ.pop("GOV_INSTANCE_TAG", None)
         self._lock = append_mod._shadow_lock_path()
         try:
             os.unlink(self._lock)
@@ -694,6 +698,164 @@ class _GcloudAppend(unittest.TestCase):
         self.assertIn(b"READ-BACK OK", out)
         self.assert_token_absent(out, err)
         self._stop(self.calls[0]["proc"])
+
+    def _set_instance_tag(self, tag):
+        if tag is None:
+            os.environ.pop("GOV_INSTANCE_TAG", None)
+        else:
+            os.environ["GOV_INSTANCE_TAG"] = tag
+
+    def _replay_child(self, raw):
+        """Run the child on the parent's stdin bytes and return the posted body."""
+        seen = {}
+
+        def fake_open(req, timeout):
+            seen["body"] = req.data
+            seen["url"] = req.full_url
+            return 200, b'{"verdict":"allow"}'
+
+        class _Stdin:
+            def __init__(self, data):
+                self.buffer = io.BytesIO(data)
+
+        with mock.patch.object(
+            append_mod, "_mint_shadow_token", return_value=TOKEN
+        ), mock.patch.object(
+            append_mod, "_open", side_effect=fake_open
+        ), mock.patch.object(
+            append_mod.sys, "stdin", _Stdin(raw)
+        ):
+            append_mod._shadow_child_main()
+        self.assertTrue(str(seen["url"]).endswith("/v1/shift"))
+        return json.loads(seen["body"].decode("utf-8"))
+
+    def test_child_posts_the_request_for_each_instance_tag(self):
+        # The parent hashes the row payload and the child posts that digest.
+        # Own tag is true, a different tag is false, unset or blank omits the key.
+        os.environ["GOV_CALLER_GCLOUD"] = "1"
+        os.environ["GOV_REFEREE_URL"] = REFEREE
+        digest = hashlib.sha256(PAYLOAD.encode("utf-8")).hexdigest()
+        cases = (
+            ("own", SOURCE, True),
+            ("wrong", "other-instance", False),
+            ("padded", SOURCE + " ", False),
+            ("unset", None, None),
+            ("blank", "", None),
+            ("blank-ws", "   ", None),
+        )
+        for name, tag, matches in cases:
+            with self.subTest(name=name):
+                self._set_instance_tag(tag)
+                self.calls.clear()
+                try:
+                    os.unlink(self._lock)
+                except OSError:
+                    pass
+                elapsed, _returned, out, err = self._run()
+                self.assertLess(elapsed, MAX_PARENT_S)
+                self.assertEqual(1, len(self.calls))
+                self.assertIn(b"READ-BACK OK", out)
+                written = bytes(self.calls[0]["written"])
+                self._stop(self.calls[0].get("proc"))
+                held = json.loads(written.decode("utf-8"))
+                self.assertEqual(digest, held["payload_sha256"])
+                self.assertNotIn(PAYLOAD, written.decode("utf-8"))
+                posted = self._replay_child(written)
+                try:
+                    os.unlink(self._lock)
+                except OSError:
+                    pass
+                self.assertEqual(_child_body(digest, matches), posted)
+                self.assertEqual(
+                    ["agent", "action", "target", "payload_sha256", "context"],
+                    list(posted["request"].keys()),
+                )
+                if matches is None:
+                    self.assertEqual({}, posted["request"]["context"])
+                else:
+                    self.assertEqual(
+                        {"sender_tag_matches_instance": matches},
+                        posted["request"]["context"],
+                    )
+                self.assert_token_absent(out, err, written)
+
+    def test_child_refuses_a_payload_sha256_that_is_not_64_lowercase_hex(self):
+        bad = (
+            None,
+            "",
+            "abc",
+            "A" * 64,
+            "g" * 64,
+            "0" * 63,
+            "0" * 65,
+            "0" * 63 + "\n",
+            True,
+            0,
+        )
+
+        class _Stdin:
+            def __init__(self, data):
+                self.buffer = io.BytesIO(data)
+
+        for value in bad:
+            with self.subTest(value=value):
+                self.calls.clear()
+                body = {
+                    "referee": REFEREE,
+                    "source_tag": SOURCE,
+                    "row_id": ROW_ID,
+                }
+                if value is not None:
+                    body["payload_sha256"] = value
+                err = io.StringIO()
+                # The child swallows exceptions. A recorder is what shows a mint,
+                # a gcloud spawn, or a post that the refusal failed to stop.
+                hit = []
+
+                def note(name):
+                    def _(*_a, **_k):
+                        hit.append(name)
+                        raise AssertionError(name)
+                    return _
+
+                with mock.patch.object(
+                    append_mod, "_mint_shadow_token", side_effect=note("mint")
+                ), mock.patch.object(
+                    append_mod, "_mint_id_token_gcloud", side_effect=note("gcloud")
+                ), mock.patch.object(
+                    append_mod, "_shadow_post", side_effect=note("post")
+                ), mock.patch.object(
+                    append_mod, "_open", side_effect=note("open")
+                ), mock.patch.object(
+                    append_mod.subprocess, "run", side_effect=note("run")
+                ), mock.patch.object(
+                    append_mod.subprocess, "Popen", side_effect=note("spawn")
+                ), mock.patch.object(
+                    append_mod.sys, "stdin", _Stdin(json.dumps(body).encode("utf-8"))
+                ), redirect_stderr(err):
+                    append_mod._shadow_child_main()
+                self.assertEqual(
+                    "shadow-check refused payload_sha256\n", err.getvalue())
+                self.assertEqual([], hit)
+                self.assertEqual([], self.calls)
+
+
+def _child_body(digest, matches):
+    """The body the child posts. The request object is exactly five keys."""
+    context = {}
+    if matches is not None:
+        context["sender_tag_matches_instance"] = matches
+    return {
+        "request": {
+            "agent": "board-append",
+            "action": "append_board_row",
+            "target": ROW_ID,
+            "payload_sha256": digest,
+            "context": context,
+        },
+        "room": "fleet",
+        "epoch": "0",
+    }
 
 
 if __name__ == "__main__":

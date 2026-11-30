@@ -25,6 +25,7 @@ Run: python3 tests/test_append_shadow.py
 """
 import base64
 import datetime
+import hashlib
 import io
 import json
 import os
@@ -174,9 +175,11 @@ class ShadowAppend(unittest.TestCase):
             "GOV_REFEREE_URL": os.environ.get("GOV_REFEREE_URL"),
             "GOV_CALLER_SA": os.environ.get("GOV_CALLER_SA"),
             "GOV_CALLER_AGENT": os.environ.get("GOV_CALLER_AGENT"),
+            "GOV_INSTANCE_TAG": os.environ.get("GOV_INSTANCE_TAG"),
             "BOARD_SPILL_URI": os.environ.get("BOARD_SPILL_URI"),
         }
         os.environ.pop("GOV_CALLER_AGENT", None)
+        os.environ.pop("GOV_INSTANCE_TAG", None)
         self.spill = tempfile.TemporaryDirectory()
         os.environ["BOARD_SPILL_URI"] = self.spill.name
         fd, self.row_path = tempfile.mkstemp(suffix=".json")
@@ -370,6 +373,40 @@ class ShadowAppend(unittest.TestCase):
         self.assertEqual(1, len(shift))
         self.assertEqual(_shift_body("desk-writer"), json.loads(shift[0]["body"]))
 
+    def test_request_body_for_own_wrong_and_blank_instance_tag(self):
+        # GOV_INSTANCE_TAG == source_tag is true. A different tag is false.
+        # Unset or blank omits the key, so context is empty.
+        cases = (
+            ("own", SOURCE, True),
+            ("wrong", "other-instance", False),
+            ("padded", SOURCE + " ", False),
+            ("unset", None, None),
+            ("blank", "", None),
+            ("blank-ws", "   ", None),
+        )
+        for name, tag, matches in cases:
+            with self.subTest(name=name):
+                if tag is None:
+                    os.environ.pop("GOV_INSTANCE_TAG", None)
+                else:
+                    os.environ["GOV_INSTANCE_TAG"] = tag
+                got = self.exercise("ok")
+                shift = [hit for hit in got.seen if hit["path"] == "/v1/shift"]
+                self.assertEqual(1, len(shift))
+                body = json.loads(shift[0]["body"])
+                self.assertEqual(_shift_body(matches=matches), body)
+                self.assertEqual(
+                    ["agent", "action", "target", "payload_sha256", "context"],
+                    list(body["request"].keys()),
+                )
+                if matches is None:
+                    self.assertEqual({}, body["request"]["context"])
+                else:
+                    self.assertEqual(
+                        {"sender_tag_matches_instance": matches},
+                        body["request"]["context"],
+                    )
+
     def test_http_400_matches_a_skipped_call(self):
         skipped = self.exercise(None)
         got = self.exercise("400")
@@ -483,14 +520,22 @@ class ShadowAppend(unittest.TestCase):
             append_mod._id_token_lifetime(_token_expiring_in(3 * 3600), time.time()))
 
 
-def _shift_body(agent="board-append"):
-    """The Client.shift body: request, room, and epoch."""
+def _shift_body(agent="board-append", matches=None):
+    """The Client.shift body. The request object is exactly five keys.
+
+    matches is True or False for sender_tag_matches_instance. None omits the
+    key, which is the unset or blank GOV_INSTANCE_TAG case.
+    """
+    context = {}
+    if matches is not None:
+        context["sender_tag_matches_instance"] = matches
     return {
         "request": {
             "agent": agent,
-            "action": "board_append",
-            "target": {"row_id": ROW_ID},
-            "context": {"source_tag": SOURCE},
+            "action": "append_board_row",
+            "target": ROW_ID,
+            "payload_sha256": hashlib.sha256(PAYLOAD.encode("utf-8")).hexdigest(),
+            "context": context,
         },
         "room": "fleet",
         "epoch": "0",
