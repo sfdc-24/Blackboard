@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -351,12 +352,17 @@ def _shadow_check(source_tag, row_id):
 # Opt-in laptop mint. Off unless GOV_CALLER_GCLOUD is exactly "1", and when it
 # is off the in-process metadata path above is the whole check. When it is on,
 # the https guard still runs in this process before any mint. The mint itself
-# and the 2s shift call run in a detached child after the board write succeeds,
-# so a slow gcloud cannot hold the append. The child request travels on stdin,
-# never on argv. The token is gcloud's stdout: it is not printed, logged,
-# written to disk, or placed in another process's argv.
+# and the 2s shift call run in a child after the board write succeeds, and
+# this process does not wait for that child, so a slow gcloud cannot hold the
+# append. One lock in the temp dir keeps a second append from starting another
+# mint while one is in flight. The child request travels on stdin, never on
+# argv. The token is gcloud's stdout: it is not printed, logged, written to
+# disk, or placed in another process's argv.
 _SHADOW_CHILD_ARG = "--shadow-child"
-_GCLOUD_MINT_TIMEOUT_S = 60
+_GCLOUD_MINT_TIMEOUT_S = 15
+# A lock younger than this is a live child. At this age it is stale and replaced.
+_GCLOUD_SHADOW_LOCK_S = 30.0
+_GCLOUD_SHADOW_LOCK_NAME = "blackboard-append-gcloud-shadow.lock"
 
 
 def _gcloud_caller_requested():
@@ -395,24 +401,20 @@ def _metadata_server_available(deadline):
 def _gcloud_prefix():
     """How to start gcloud. An argument-list prefix, never a shell.
 
-    POSIX runs the `gcloud` executable on PATH. Windows CreateProcess will not
-    start a .cmd or .bat, so a gcloud.py next to gcloud.cmd (the test shim, or
-    a launcher dropped beside the SDK wrapper) or the Cloud SDK's lib/gcloud.py
-    is started with this interpreter. A Win32 gcloud.exe is run directly.
+    POSIX runs the `gcloud` executable on PATH. On Windows a fixed argument
+    list runs gcloud.cmd itself, so that wrapper is the program. A gcloud.py
+    beside the .cmd is the test shim (or a launcher dropped next to the SDK
+    wrapper) and is still started with this interpreter. The Cloud SDK's
+    lib/gcloud.py is not used: Python 3.14 is not a gcloud-supported
+    interpreter. A Win32 gcloud.exe is used only when no .cmd is on PATH.
     """
     if os.name != "nt":
         return [shutil.which("gcloud") or "gcloud"]
     batch = shutil.which("gcloud.cmd") or shutil.which("gcloud.bat")
     if batch:
-        folder = os.path.dirname(batch)
-        beside = os.path.join(folder, "gcloud.py")
-        lib = os.path.normpath(os.path.join(folder, os.pardir, "lib", "gcloud.py"))
-        for candidate in (beside, lib):
-            if os.path.isfile(candidate):
-                return [sys.executable, candidate]
-        exe = shutil.which("gcloud.exe")
-        if exe:
-            return [exe]
+        beside = os.path.join(os.path.dirname(batch), "gcloud.py")
+        if os.path.isfile(beside):
+            return [sys.executable, beside]
         return [batch]
     py = shutil.which("gcloud.py")
     if py:
@@ -447,16 +449,20 @@ def _mint_id_token_gcloud(audience):
     account = os.environ.get("GOV_CALLER_SA", "").strip()
     if not account:
         raise RuntimeError("caller identity unavailable")
+    run_kwargs = {
+        "shell": False,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+        "timeout": _GCLOUD_MINT_TIMEOUT_S,
+        "check": False,
+    }
+    # The shadow child is not a detached process, but it has no console of its
+    # own. Without this flag the gcloud child opens a visible console on Windows.
+    if os.name == "nt":
+        run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     try:
-        done = subprocess.run(
-            _gcloud_argv(account, audience),
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=_GCLOUD_MINT_TIMEOUT_S,
-            check=False,
-        )
+        done = subprocess.run(_gcloud_argv(account, audience), **run_kwargs)
     except subprocess.TimeoutExpired as exc:
         exc.stdout = None
         exc.stderr = None
@@ -520,17 +526,112 @@ def _prepare_gcloud_shadow(source_tag, row_id):
         return None
 
 
-def _spawn_shadow_child(request):
-    """Start the detached shadow child and return without waiting for it.
+def _shadow_lock_path():
+    """The single-flight lock. One file, in the temp dir, for every append."""
+    return os.path.join(tempfile.gettempdir(), _GCLOUD_SHADOW_LOCK_NAME)
 
-    The request bytes go to stdin. argv is only the interpreter, this file,
-    and a mode flag. On Windows the child is created with CREATE_NO_WINDOW |
-    DETACHED_PROCESS. On POSIX it is a new session. Its stdout and stderr are
-    discarded so nothing it prints can join the append's output.
+
+def _acquire_shadow_lock():
+    """Take the lock. Return its nonce, or None when a live child already holds it.
+
+    The file is opened with O_CREAT|O_EXCL. A lock younger than 30s means a
+    mint is in flight, and the caller skips the spawn. A lock that is not
+    younger than 30s is stale and replaced. The nonce is what this owner
+    writes; only that owner may remove the file.
     """
+    path = _shadow_lock_path()
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    nonce = "%s-%s" % (os.getpid(), time.time_ns())
+
+    def create():
+        fd = os.open(path, flags, 0o600)
+        try:
+            os.write(fd, nonce.encode("ascii"))
+        finally:
+            os.close(fd)
+
     try:
-        payload = json.dumps(request, separators=(",", ":")).encode("utf-8")
+        create()
+        return nonce
+    except FileExistsError:
+        pass
+    except OSError:
+        return None
+    try:
+        age = time.time() - os.path.getmtime(path)
+    except FileNotFoundError:
+        try:
+            create()
+        except (FileExistsError, OSError):
+            return None
+        return nonce
+    except OSError:
+        return None
+    if age < _GCLOUD_SHADOW_LOCK_S:
+        return None
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    try:
+        create()
+    except (FileExistsError, OSError):
+        return None
+    return nonce
+
+
+def _release_shadow_lock(nonce):
+    """Remove the lock if `nonce` is still the owner. Missing or replaced is fine."""
+    if not isinstance(nonce, str) or not nonce:
+        return
+    path = _shadow_lock_path()
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except OSError:
+        return
+    try:
+        owned = os.read(fd, 256)
+    except OSError:
+        owned = b""
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if owned != nonce.encode("ascii"):
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _spawn_shadow_child(request):
+    """Start the shadow child and return without waiting for it.
+
+    A single-flight lock is taken first. A lock younger than 30s means a
+    child is already minting, so this spawn is skipped. A lock that is not
+    younger than 30s is stale and replaced. The request bytes, including the
+    lock nonce, go to stdin. argv is only the interpreter, this file, and a
+    mode flag. On Windows the child is created with CREATE_NO_WINDOW |
+    CREATE_NEW_PROCESS_GROUP and not DETACHED_PROCESS: Windows ignores
+    CREATE_NO_WINDOW when DETACHED_PROCESS is set, and a detached child has
+    no console, so its gcloud subprocess opens a visible one. On POSIX the
+    child is a new session. Its stdout and stderr are discarded so nothing it
+    prints can join the append's output. The child releases the lock when it
+    finishes. If the child never starts, this process releases the lock.
+    """
+    nonce = _acquire_shadow_lock()
+    if nonce is None:
+        return
+    try:
+        body = dict(request)
+        body["lock"] = nonce
+        payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
     except Exception:
+        _release_shadow_lock(nonce)
         print("shadow-check verdict=unavailable", file=sys.stderr)
         return
     argv = [sys.executable, os.path.abspath(__file__), _SHADOW_CHILD_ARG]
@@ -543,13 +644,14 @@ def _spawn_shadow_child(request):
     }
     if os.name == "nt":
         kwargs["creationflags"] = (
-            subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
+            subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
         )
     else:
         kwargs["start_new_session"] = True
     try:
         proc = subprocess.Popen(argv, **kwargs)
     except Exception:
+        _release_shadow_lock(nonce)
         print("shadow-check verdict=unavailable", file=sys.stderr)
         return
     try:
@@ -565,6 +667,7 @@ def _spawn_shadow_child(request):
             proc.kill()
         except Exception:
             pass
+        _release_shadow_lock(nonce)
         print("shadow-check verdict=unavailable", file=sys.stderr)
 
 
@@ -573,13 +676,19 @@ def _shadow_child_main():
 
     The https guard runs before either mint. Nothing is printed: the token
     must not reach stdout, stderr, or a file, and the parent has already
-    moved on.
+    moved on. The single-flight lock is released on the way out, and only
+    when this child still owns it.
     """
+    nonce = None
     try:
         raw = sys.stdin.buffer.read(_SHADOW_BODY_MAX + 1)
         if not raw or len(raw) > _SHADOW_BODY_MAX:
             return
         req = json.loads(raw.decode("utf-8"))
+        if isinstance(req, dict):
+            candidate = req.get("lock")
+            if isinstance(candidate, str):
+                nonce = candidate
         if not isinstance(req, dict):
             return
         referee = req.get("referee")
@@ -598,6 +707,8 @@ def _shadow_child_main():
         _shadow_post(referee, source_tag, row_id, deadline, token)
     except Exception:
         return
+    finally:
+        _release_shadow_lock(nonce)
 
 
 def _conflicting_keys(payload):
@@ -704,8 +815,9 @@ def main(require_sender_identity=False):
     #
     # GOV_CALLER_GCLOUD=1 does not mint on this side of the write. The https
     # guard still runs now, before any child and before any mint. The mint and
-    # the shift call happen only after the write below succeeds, in a detached
-    # child, so the append does not wait on gcloud. Flag off is the in-process
+    # the shift call happen only after the write below succeeds, in a child
+    # this process does not wait for, so the append does not wait on gcloud.
+    # A live single-flight lock skips that spawn. Flag off is the in-process
     # check and nothing else: no child.
     gcloud_shadow = None
     if _gcloud_caller_requested():

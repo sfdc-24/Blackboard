@@ -2,9 +2,11 @@
 
 GOV_CALLER_GCLOUD=1, and only that value, mints the caller identity with
 gcloud when the metadata server is unavailable. The append does not wait:
-after the board write succeeds it starts a detached child and returns. The
-child reads the request on stdin, mints, performs the existing 2s shift
-call, and exits. Flag off spawns no child and does not call gcloud.
+after the board write succeeds it starts a child and returns. The child
+reads the request on stdin, mints, performs the existing 2s shift call, and
+exits. A temp-dir lock younger than 30s skips that spawn; an older lock is
+replaced. The mint itself times out at 15s. Flag off spawns no child and
+does not call gcloud.
 
 An http referee is refused before a child is started and before any mint.
 
@@ -47,6 +49,11 @@ SLEEP_S = 5.0
 # The parent must be back before the shim finishes its sleep. 4s leaves a
 # second of slack for a slow scheduler and is still under the 5s sleep.
 MAX_PARENT_S = 4.0
+# Win32 creation flags. Present on Windows via subprocess; patched in on
+# other platforms so the nt branch can be asserted here too.
+CREATE_NO_WINDOW = 0x08000000
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+DETACHED_PROCESS = 0x00000008
 
 SHIM = r'''
 import json
@@ -123,6 +130,11 @@ class _GcloudAppend(unittest.TestCase):
         os.environ["FAKE_GCLOUD_DIR"] = str(self.record)
         os.environ["PATH"] = str(self.bin_dir) + os.pathsep + os.environ.get("PATH", "")
         os.environ["GOV_CALLER_SA"] = CALLER
+        self._lock = append_mod._shadow_lock_path()
+        try:
+            os.unlink(self._lock)
+        except OSError:
+            pass
         fd, self.row_path = tempfile.mkstemp(suffix=".json")
         os.close(fd)
         Path(self.row_path).write_text(json.dumps({
@@ -226,6 +238,10 @@ class _GcloudAppend(unittest.TestCase):
             os.unlink(self.row_path)
         except OSError:
             pass
+        try:
+            os.unlink(self._lock)
+        except OSError:
+            pass
         self.spill.cleanup()
         self.work.cleanup()
 
@@ -278,6 +294,8 @@ class _GcloudAppend(unittest.TestCase):
         for path in Path(self.spill.name).rglob("*"):
             if path.is_file():
                 self.assertNotIn(needle, path.read_bytes(), str(path))
+        if os.path.isfile(self._lock):
+            self.assertNotIn(needle, Path(self._lock).read_bytes(), self._lock)
         self.assertNotIn(TOKEN, self._log.getvalue())
 
     def test_flag_off_spawns_no_child(self):
@@ -295,6 +313,7 @@ class _GcloudAppend(unittest.TestCase):
                 elapsed, _returned, out, err = self._run()
                 self.assertEqual([], self.calls)
                 self.assertFalse((self.record / "started").exists())
+                self.assertFalse(os.path.exists(self._lock))
                 self.assertLess(elapsed, MAX_PARENT_S)
                 self.assertIn(b"READ-BACK OK", out)
                 self.assertIn(b"shadow-check verdict=unavailable\n", err)
@@ -322,15 +341,25 @@ class _GcloudAppend(unittest.TestCase):
         self.assertIs(call["shell"], False)
         if os.name == "nt":
             flags = call["creationflags"]
-            self.assertEqual(flags & subprocess.CREATE_NO_WINDOW, subprocess.CREATE_NO_WINDOW)
-            self.assertEqual(flags & subprocess.DETACHED_PROCESS, subprocess.DETACHED_PROCESS)
+            self.assertEqual(
+                flags,
+                subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+            self.assertEqual(flags & subprocess.DETACHED_PROCESS, 0)
         else:
             self.assertTrue(call["start_new_session"])
+            self.assertEqual(call["creationflags"], 0)
         written = bytes(call["written"])
         self.assertIn(REFEREE.encode("utf-8"), written)
         self.assertIn(ROW_ID.encode("utf-8"), written)
         self.assertNotIn(TOKEN.encode("utf-8"), written)
         self.assertNotIn(CALLER.encode("utf-8"), written)
+        held = json.loads(written.decode("utf-8"))
+        self.assertEqual(
+            Path(self._lock).read_text(encoding="ascii"),
+            held["lock"],
+        )
+        self.assertNotIn(TOKEN, held["lock"])
         joined_argv = " ".join(str(part) for part in child_argv)
         self.assertNotIn(TOKEN, joined_argv)
         self.assertNotIn(REFEREE, joined_argv)
@@ -370,6 +399,7 @@ class _GcloudAppend(unittest.TestCase):
         self.assert_token_absent(out, err, child_out, child_err, written, json.dumps(gcloud_argv))
         self.assertNotIn(TOKEN.encode("utf-8"), joined_argv.encode("utf-8"))
         self.assertNotIn(CALLER.encode("utf-8"), out + err)
+        self.assertFalse(os.path.exists(self._lock))
 
     def test_http_referee_is_refused_before_any_mint(self):
         os.environ["GOV_CALLER_GCLOUD"] = "1"
@@ -391,6 +421,184 @@ class _GcloudAppend(unittest.TestCase):
         self.assertTrue(HTTP_REFEREE.startswith("http://"))
         self.assertFalse(HTTP_REFEREE.startswith("https://"))
         self.assert_token_absent(out, err)
+        self.assertFalse(os.path.exists(self._lock))
+
+    def test_fresh_lock_skips_the_spawn(self):
+        os.environ["GOV_CALLER_GCLOUD"] = "1"
+        os.environ["GOV_REFEREE_URL"] = REFEREE
+        fd = os.open(self._lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.write(fd, b"live")
+        os.close(fd)
+        elapsed, _returned, out, err = self._run()
+        self.assertLess(elapsed, MAX_PARENT_S)
+        self.assertEqual([], self.calls)
+        self.assertFalse((self.record / "started").exists())
+        self.assertEqual(b"live", Path(self._lock).read_bytes())
+        self.assertIn(b"READ-BACK OK", out)
+        self.assert_token_absent(out, err)
+
+    def test_stale_lock_is_taken_over(self):
+        os.environ["GOV_CALLER_GCLOUD"] = "1"
+        os.environ["GOV_REFEREE_URL"] = REFEREE
+        fd = os.open(self._lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.write(fd, b"stale")
+        os.close(fd)
+        stale_at = time.time() - 31
+        os.utime(self._lock, (stale_at, stale_at))
+        elapsed, _returned, out, err = self._run()
+        self.assertLess(elapsed, MAX_PARENT_S)
+        self.assertEqual(1, len(self.calls))
+        self.assertTrue(os.path.isfile(self._lock))
+        self.assertNotEqual(b"stale", Path(self._lock).read_bytes())
+        self.assertGreater(os.path.getmtime(self._lock), stale_at + 30)
+        self.assertNotIn(TOKEN.encode("utf-8"), Path(self._lock).read_bytes())
+        self.assertIn(b"READ-BACK OK", out)
+        self.assert_token_absent(out, err)
+        self._stop(self.calls[0]["proc"])
+
+    def test_mint_timeout_is_15_seconds(self):
+        os.environ["GOV_CALLER_GCLOUD"] = "1"
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["argv"] = list(argv)
+            seen["kwargs"] = kwargs
+
+            class Done:
+                returncode = 0
+                stdout = (TOKEN + "\n").encode("ascii")
+
+            return Done()
+
+        with mock.patch.object(append_mod.subprocess, "run", fake_run):
+            token = append_mod._mint_id_token_gcloud(REFEREE)
+        self.assertEqual(TOKEN, token)
+        self.assertEqual(15, append_mod._GCLOUD_MINT_TIMEOUT_S)
+        self.assertEqual(15, seen["kwargs"]["timeout"])
+        self.assertIs(seen["kwargs"]["shell"], False)
+        self.assertIs(seen["kwargs"]["stderr"], subprocess.DEVNULL)
+        self.assertIs(seen["kwargs"]["stdin"], subprocess.DEVNULL)
+        self.assertNotIn("creationflags", seen["kwargs"])
+        self.assertNotIn(TOKEN, json.dumps(seen["argv"]))
+
+    def test_spawn_and_gcloud_creationflags_on_nt(self):
+        os.environ["GOV_CALLER_GCLOUD"] = "1"
+        captured = {}
+
+        class _Stdin:
+            def write(self, data):
+                captured["written"] = data
+                return len(data)
+
+            def flush(self):
+                return None
+
+            def close(self):
+                return None
+
+        class _Proc:
+            stdin = _Stdin()
+
+        def fake_popen(argv, **kwargs):
+            captured["argv"] = list(argv)
+            captured["kwargs"] = kwargs
+            return _Proc()
+
+        def fake_run(argv, **kwargs):
+            captured["run_argv"] = list(argv)
+            captured["run_kwargs"] = kwargs
+
+            class Done:
+                returncode = 0
+                stdout = (TOKEN + "\n").encode("ascii")
+
+            return Done()
+
+        with mock.patch.object(append_mod.os, "name", "nt"), \
+                mock.patch.object(
+                    append_mod.subprocess, "CREATE_NO_WINDOW", CREATE_NO_WINDOW, create=True,
+                ), \
+                mock.patch.object(
+                    append_mod.subprocess, "CREATE_NEW_PROCESS_GROUP",
+                    CREATE_NEW_PROCESS_GROUP, create=True,
+                ), \
+                mock.patch.object(
+                    append_mod.subprocess, "DETACHED_PROCESS", DETACHED_PROCESS, create=True,
+                ), \
+                mock.patch.object(append_mod.subprocess, "Popen", fake_popen), \
+                mock.patch.object(append_mod.subprocess, "run", fake_run):
+            append_mod._spawn_shadow_child({
+                "referee": REFEREE,
+                "source_tag": SOURCE,
+                "row_id": ROW_ID,
+            })
+            token = append_mod._mint_id_token_gcloud(REFEREE)
+        flags = captured["kwargs"]["creationflags"]
+        self.assertEqual(flags, CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        self.assertEqual(flags & DETACHED_PROCESS, 0)
+        self.assertNotIn("start_new_session", captured["kwargs"])
+        self.assertIs(captured["kwargs"]["shell"], False)
+        self.assertIs(captured["kwargs"]["stdout"], subprocess.DEVNULL)
+        self.assertIs(captured["kwargs"]["stderr"], subprocess.DEVNULL)
+        self.assertEqual(TOKEN, token)
+        self.assertEqual(15, captured["run_kwargs"]["timeout"])
+        self.assertEqual(CREATE_NO_WINDOW, captured["run_kwargs"]["creationflags"])
+        self.assertEqual(
+            captured["run_kwargs"]["creationflags"] & DETACHED_PROCESS, 0,
+        )
+        self.assertIs(captured["run_kwargs"]["shell"], False)
+        self.assertIs(captured["run_kwargs"]["stderr"], subprocess.DEVNULL)
+        self.assertNotIn(TOKEN, json.dumps(captured["run_argv"]))
+        self.assertTrue(os.path.isfile(self._lock))
+        self.assertNotIn(TOKEN.encode("utf-8"), Path(self._lock).read_bytes())
+
+    def test_windows_prefix_prefers_gcloud_cmd_over_sdk_python(self):
+        root = Path(self.work.name) / "sdk" / "bin"
+        root.mkdir(parents=True)
+        cmd = root / "gcloud.cmd"
+        cmd.write_text("@echo off\r\n", encoding="utf-8")
+        lib = root.parent / "lib" / "gcloud.py"
+        lib.parent.mkdir()
+        lib.write_text("raise SystemExit('sdk python')\n", encoding="utf-8")
+        exe = root / "gcloud.exe"
+        exe.write_text("", encoding="utf-8")
+
+        def which(name):
+            if name == "gcloud.cmd":
+                return str(cmd)
+            if name == "gcloud.exe":
+                return str(exe)
+            if name == "gcloud.py":
+                return str(lib)
+            return None
+
+        with mock.patch.object(append_mod.os, "name", "nt"), \
+                mock.patch.object(append_mod.shutil, "which", side_effect=which):
+            prefix = append_mod._gcloud_prefix()
+        self.assertEqual([str(cmd)], prefix)
+        self.assertNotIn(str(lib), prefix)
+        self.assertNotIn(sys.executable, prefix)
+
+    def test_windows_prefix_keeps_the_shim_beside_the_cmd(self):
+        root = Path(self.work.name) / "shimbin"
+        root.mkdir()
+        cmd = root / "gcloud.cmd"
+        py = root / "gcloud.py"
+        cmd.write_text("@echo off\r\n", encoding="utf-8")
+        py.write_text("print('shim')\n", encoding="utf-8")
+        lib = root.parent / "lib" / "gcloud.py"
+        lib.parent.mkdir(exist_ok=True)
+        lib.write_text("raise SystemExit('sdk python')\n", encoding="utf-8")
+
+        def which(name):
+            if name == "gcloud.cmd":
+                return str(cmd)
+            return None
+
+        with mock.patch.object(append_mod.os, "name", "nt"), \
+                mock.patch.object(append_mod.shutil, "which", side_effect=which):
+            prefix = append_mod._gcloud_prefix()
+        self.assertEqual([sys.executable, str(py)], prefix)
 
 
 if __name__ == "__main__":
