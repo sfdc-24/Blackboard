@@ -5,11 +5,15 @@ A referee that is down, slower than the 2s budget, or returns HTTP 500 must
 leave the append's own output and the written row byte-for-byte identical to
 a run that skips the call, and must not print the bearer token.
 
+A referee URL whose scheme is not https is refused before a token is minted
+and before any call is made. The append still succeeds.
+
 The clock is frozen so two runs stamp the same timestamp. The only way the
 written bytes can differ is if the check changes them.
 
 No network. The referee, the metadata server, and the identity endpoint are
-one local stub.
+one local stub. The referee URL under test is https; the stub speaks http,
+and the test double rewrites only that local call after the scheme check.
 
 Run: python3 tests/test_append_shadow.py
 """
@@ -24,6 +28,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler
@@ -174,6 +179,7 @@ class ShadowAppend(unittest.TestCase):
         self._load_env = append_mod.load_env
         self._meta = append_mod._METADATA_TOKEN_URL
         self._iam = append_mod._IAM_ID_TOKEN_PREFIX
+        self._open = append_mod._open
 
     def tearDown(self):
         append_mod.datetime = self._datetime
@@ -183,6 +189,7 @@ class ShadowAppend(unittest.TestCase):
         append_mod.load_env = self._load_env
         append_mod._METADATA_TOKEN_URL = self._meta
         append_mod._IAM_ID_TOKEN_PREFIX = self._iam
+        append_mod._open = self._open
         sys.argv = self._argv
         for key, value in self._env.items():
             if value is None:
@@ -199,23 +206,25 @@ class ShadowAppend(unittest.TestCase):
         thread.start()
         self.assertTrue(server.ready.wait(2), "stub did not start")
         host, port = server.server_address
-        base = "http://%s:%d" % (host, port)
+        http_base = "http://%s:%d" % (host, port)
         # Held open and not listening, so the port stays ours and connect
         # is refused for the whole call.
         held = socket.socket()
         held.bind(("127.0.0.1", 0))
         referee = None
         if mode == "down":
-            referee = "http://127.0.0.1:%d" % held.getsockname()[1]
+            referee = "https://127.0.0.1:%d" % held.getsockname()[1]
         elif mode in ("slow", "500"):
-            referee = base
+            referee = "https://%s:%d" % (host, port)
+        elif mode == "cleartext":
+            referee = "http://127.0.0.1:%d" % held.getsockname()[1]
         os.environ["GOV_CALLER_SA"] = CALLER
         if referee is None:
             os.environ.pop("GOV_REFEREE_URL", None)
         else:
             os.environ["GOV_REFEREE_URL"] = referee
-        append_mod._METADATA_TOKEN_URL = base + "/metadata/token"
-        append_mod._IAM_ID_TOKEN_PREFIX = base + "/iam/"
+        append_mod._METADATA_TOKEN_URL = http_base + "/metadata/token"
+        append_mod._IAM_ID_TOKEN_PREFIX = http_base + "/iam/"
         sent = {}
 
         def fetch(url, data=None, tries=None):
@@ -234,6 +243,17 @@ class ShadowAppend(unittest.TestCase):
             "BUS_SECRET": "unused-in-this-test",
         }
         append_mod.signature.check = lambda *a, **k: []
+        real_open = append_mod._open
+
+        def open_local(req, timeout):
+            # The scheme check has already accepted https. The stub is http.
+            url = req.full_url
+            prefix = "https://127.0.0.1:"
+            if isinstance(url, str) and url.startswith(prefix):
+                req.full_url = "http://127.0.0.1:" + url[len(prefix):]
+            return real_open(req, timeout)
+
+        append_mod._open = open_local
         sys.argv = ["append.py", self.row_path]
         out, err = io.StringIO(), io.StringIO()
         started = time.monotonic()
@@ -242,6 +262,7 @@ class ShadowAppend(unittest.TestCase):
                 append_mod.main()
             elapsed = time.monotonic() - started
         finally:
+            append_mod._open = real_open
             server.shutdown()
             server.server_close()
             held.close()
@@ -311,6 +332,32 @@ class ShadowAppend(unittest.TestCase):
             json.loads(shift[0]["body"]),
         )
         self.assertEqual("Bearer " + ID_TOKEN, shift[0]["authorization"])
+
+    def test_http_url_mints_no_token_and_makes_no_call(self):
+        skipped = self.exercise(None)
+        with mock.patch.object(
+            append_mod, "_mint_id_token", side_effect=AssertionError("mint")
+        ) as mint, mock.patch(
+            "urllib.request.urlopen", side_effect=AssertionError("urlopen")
+        ) as urlopen, mock.patch(
+            "urllib.request.Request", side_effect=AssertionError("request")
+        ) as request, mock.patch(
+            "urllib.request.OpenerDirector.open", side_effect=AssertionError("open")
+        ) as opened:
+            got = self.exercise("cleartext")
+        mint.assert_not_called()
+        urlopen.assert_not_called()
+        request.assert_not_called()
+        opened.assert_not_called()
+        self.assertTrue(got.referee.startswith("http://"))
+        self.assertFalse(got.referee.startswith("https://"))
+        self.assertEqual(skipped.stdout, got.stdout)
+        self.assertEqual(skipped.body, got.body)
+        self.assertEqual(skipped.row, got.row)
+        self.assertEqual([], got.seen)
+        self.assertEqual(b"shadow-check verdict=skipped\n", got.stderr)
+        self.assertNotIn(ID_TOKEN.encode("utf-8"), got.stdout + got.stderr + got.body)
+        self.assertNotIn(ACCESS_TOKEN.encode("utf-8"), got.stdout + got.stderr + got.body)
 
 
 if __name__ == "__main__":

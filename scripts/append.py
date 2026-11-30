@@ -143,7 +143,19 @@ def _mint_id_token(audience, deadline):
     return token
 
 
+def _referee_is_https(referee):
+    """True only for an https URL with a host.
+
+    Checked before a token is minted and before any network call. A cleartext
+    scheme must never get past this.
+    """
+    parsed = urllib.parse.urlparse(referee)
+    return parsed.scheme.lower() == "https" and bool(parsed.netloc)
+
+
 def _shadow_verdict(referee, source_tag, row_id, deadline):
+    if not _referee_is_https(referee):
+        raise RuntimeError("referee url refused")
     token = _mint_id_token(referee, deadline)
     body = json.dumps({
         "agent": source_tag,
@@ -198,17 +210,21 @@ def _shadow_ask(referee, source_tag, row_id):
 def _shadow_check(source_tag, row_id):
     """Ask the referee in shadow mode. Never raises and never changes the append.
 
-    Unset or empty GOV_REFEREE_URL skips the call with no log line. Every other
-    outcome, including a failed token mint, is one verdict line on stderr.
+    Unset or empty GOV_REFEREE_URL skips the call with no log line. A URL whose
+    scheme is not https is refused before a token is minted and before any
+    network call; that refusal is one line, shadow-check verdict=skipped.
+    Every other outcome, including a failed token mint, is one verdict line
+    on stderr.
     """
     try:
         referee = os.environ.get("GOV_REFEREE_URL", "").strip().rstrip("/")
         if not referee:
             return
-        parsed = urllib.parse.urlparse(referee)
-        verdict = "unavailable"
-        if parsed.scheme in ("http", "https") and parsed.netloc:
-            verdict = _shadow_ask(referee, str(source_tag), str(row_id))
+        # Refuse first. _shadow_ask is what mints a token and opens a connection.
+        if not _referee_is_https(referee):
+            print("shadow-check verdict=skipped", file=sys.stderr)
+            return
+        verdict = _shadow_ask(referee, str(source_tag), str(row_id))
         if not _VERDICT_RE.fullmatch(verdict):
             verdict = "unavailable"
         print("shadow-check verdict=%s" % verdict, file=sys.stderr)
@@ -313,9 +329,10 @@ def main(require_sender_identity=False):
     if fitted["truncated"]:
         print("LONG PAYLOAD: %d chars -> truncated=1 (not stored)" % fitted["chars"])
     row[5] = payload
-    # Shadow only. A down referee, a slow one, a 500, or a mint failure logs a
-    # verdict and falls through. This call does not receive `row`, so it cannot
-    # rewrite the bytes that are about to be written.
+    # Shadow only. A referee URL that is not https is skipped. A down referee,
+    # a slow one, a 500, or a mint failure logs a verdict and falls through.
+    # This call does not receive `row`, so it cannot rewrite the bytes that
+    # are about to be written.
     _shadow_check(row[2], row[0])
     # tries=1 is deliberately explicit even though fetch() now enforces the same
     # rule for every append. The v1 bus does not dedup, and a googleusercontent
