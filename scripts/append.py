@@ -45,6 +45,11 @@ _SHADOW_BODY_MAX = 16384
 _ID_TOKEN_LIFETIME_S = 3600.0
 _ID_TOKEN_REFRESH_EARLY_S = 300.0
 _VERDICT_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
+# Client.shift defaults. request.agent is the caller the referee maps this
+# token to, not the row's source_tag. A blank GOV_CALLER_AGENT keeps the default.
+_DEFAULT_CALLER_AGENT = "board-append"
+_SHADOW_ROOM = "fleet"
+_SHADOW_EPOCH = "0"
 # Access token of the runtime identity, then an ID token for GOV_CALLER_SA.
 # Tests retarget these two strings at a local stub. Nothing else may.
 _METADATA_TOKEN_URL = (
@@ -257,14 +262,34 @@ def _referee_is_https(referee):
     return parsed.scheme.lower() == "https" and bool(parsed.netloc)
 
 
+def _shadow_caller_agent():
+    """The agent name Client.shift puts on the request.
+
+    The referee accepts a proposal only when this matches the caller it mapped
+    from the token. GOV_CALLER_AGENT overrides it; unset or blank stays the default.
+    """
+    agent = os.environ.get("GOV_CALLER_AGENT", "").strip()
+    return agent or _DEFAULT_CALLER_AGENT
+
+
 def _shadow_post(referee, source_tag, row_id, deadline, token):
-    """POST the shadow check. The deadline covers this call and nothing else."""
+    """POST the shadow check. The deadline covers this call and nothing else.
+
+    The body is the Client.shift shape: {"request", "room", "epoch"}. The row's
+    source_tag rides in request.context. Both the in-process check and the
+    gcloud child call this, so both send the same body.
+    """
     if not _referee_is_https(referee):
         raise RuntimeError("referee url refused")
     body = json.dumps({
-        "agent": source_tag,
-        "action": "board_append",
-        "target": row_id,
+        "request": {
+            "agent": _shadow_caller_agent(),
+            "action": "board_append",
+            "target": {"row_id": row_id},
+            "context": {"source_tag": source_tag},
+        },
+        "room": _SHADOW_ROOM,
+        "epoch": _SHADOW_EPOCH,
     }).encode("utf-8")
     status, raw = _open(
         urllib.request.Request(
