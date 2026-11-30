@@ -2,9 +2,10 @@
 
 GOV_CALLER_GCLOUD=1, and only that value, mints the caller identity with
 gcloud when the metadata server is unavailable. The append does not wait:
-after the board write succeeds it starts a child and returns. The child
-reads the request on stdin, mints, performs the existing 2s shift call, and
-exits. A temp-dir lock younger than 30s skips that spawn; an older lock is
+after the exact Row_ID read-back confirms the row, it starts a child and
+returns. An ok=false body, a missed read-back, or an exception starts no
+child. The child reads the request on stdin, mints, performs the existing
+2s shift call, and exits. A temp-dir lock younger than 30s skips that spawn; an older lock is
 replaced. The mint itself times out at 15s. Flag off spawns no child and
 does not call gcloud.
 
@@ -602,6 +603,97 @@ class _GcloudAppend(unittest.TestCase):
                 mock.patch.object(append_mod.shutil, "which", side_effect=which):
             prefix = append_mod._gcloud_prefix()
         self.assertEqual([sys.executable, str(py)], prefix)
+
+    def test_ok_false_body_spawns_no_child(self):
+        # The bus answers HTTP 200 with ok:false. The row read-back can still
+        # find an exact match; that must not start a child.
+        os.environ["GOV_CALLER_GCLOUD"] = "1"
+        os.environ["GOV_REFEREE_URL"] = REFEREE
+        sent = {}
+
+        def fetch(url, data=None, tries=None):
+            sent["sheet"] = list(data["sheetRow"])
+            return '{"ok":false,"error":"rejected"}'
+
+        def read_rows(env, match=None):
+            self.assertEqual([], self.calls)
+            return {"rows": [list(sent["sheet"])]}
+
+        append_mod.fetch = fetch
+        append_mod.read_rows = read_rows
+        elapsed, _returned, out, err = self._run()
+        self.assertLess(elapsed, MAX_PARENT_S)
+        self.assertEqual([], self.calls)
+        self.assertFalse((self.record / "started").exists())
+        self.assertFalse(os.path.exists(self._lock))
+        self.assertIn(b"APPEND response: {\"ok\":false", out)
+        self.assertIn(b"READ-BACK OK", out)
+        self.assert_token_absent(out, err)
+
+    def test_readback_miss_spawns_no_child(self):
+        # ok:true is not proof. Three reads that never see the Row_ID must
+        # leave the child unstarted.
+        os.environ["GOV_CALLER_GCLOUD"] = "1"
+        os.environ["GOV_REFEREE_URL"] = REFEREE
+
+        def fetch(url, data=None, tries=None):
+            return '{"ok":true}'
+
+        def read_rows(env, match=None):
+            self.assertEqual([], self.calls)
+            return {"rows": []}
+
+        append_mod.fetch = fetch
+        append_mod.read_rows = read_rows
+        append_mod._clear_id_token_cache()
+        sys.argv = ["append.py", self.row_path]
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught:
+                append_mod.main()
+        output = out.getvalue().encode("utf-8")
+        self.assertEqual(1, caught.exception.code)
+        self.assertEqual([], self.calls)
+        self.assertFalse((self.record / "started").exists())
+        self.assertFalse(os.path.exists(self._lock))
+        self.assertIn(b"READ-BACK FAILED", output)
+        self.assertNotIn(b"READ-BACK OK", output)
+        self.assert_token_absent(output, err.getvalue().encode("utf-8"))
+
+    def test_confirmed_row_spawns_one_child(self):
+        # A miss, then one exact Row_ID match. The child starts once, after
+        # that match, and not on the miss that came first.
+        os.environ["GOV_CALLER_GCLOUD"] = "1"
+        os.environ["GOV_REFEREE_URL"] = REFEREE
+        sent = {}
+        reads = {"n": 0}
+
+        def fetch(url, data=None, tries=None):
+            sent["sheet"] = list(data["sheetRow"])
+            return '{"ok":true}'
+
+        def read_rows(env, match=None):
+            self.assertEqual([], self.calls)
+            reads["n"] += 1
+            if reads["n"] == 1:
+                return {"rows": []}
+            return {"rows": [list(sent["sheet"])]}
+
+        append_mod.fetch = fetch
+        append_mod.read_rows = read_rows
+        elapsed, _returned, out, err = self._run()
+        self.assertLess(elapsed, MAX_PARENT_S)
+        self.assertEqual(2, reads["n"])
+        self.assertEqual(1, len(self.calls))
+        self.assertEqual(
+            [sys.executable, os.path.abspath(append_mod.__file__), append_mod._SHADOW_CHILD_ARG],
+            self.calls[0]["argv"],
+        )
+        self.assertIs(self.calls[0]["shell"], False)
+        self.assertIn(b"read-back attempt 1: row_id not found yet", out)
+        self.assertIn(b"READ-BACK OK", out)
+        self.assert_token_absent(out, err)
+        self._stop(self.calls[0]["proc"])
 
 
 if __name__ == "__main__":

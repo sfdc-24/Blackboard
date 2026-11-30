@@ -377,9 +377,9 @@ def _shadow_check(source_tag, row_id):
 # Opt-in laptop mint. Off unless GOV_CALLER_GCLOUD is exactly "1", and when it
 # is off the in-process metadata path above is the whole check. When it is on,
 # the https guard still runs in this process before any mint. The mint itself
-# and the 2s shift call run in a child after the board write succeeds, and
-# this process does not wait for that child, so a slow gcloud cannot hold the
-# append. One lock in the temp dir keeps a second append from starting another
+# and the 2s shift call run in a child after the read-back confirms the row,
+# and this process does not wait for that child, so a slow gcloud cannot hold
+# the append. One lock in the temp dir keeps a second append from starting another
 # mint while one is in flight. The child request travels on stdin, never on
 # argv. The token is gcloud's stdout: it is not printed, logged, written to
 # disk, or placed in another process's argv.
@@ -736,6 +736,28 @@ def _shadow_child_main():
         _release_shadow_lock(nonce)
 
 
+def _append_body_rejected(body):
+    """True when the bus body says the append did not land.
+
+    Apps Script answers HTTP 200 and puts ok:false in the JSON, so fetch()
+    returns that body instead of raising. A false ok is not a landed row.
+    Anything that is not a JSON object with ok set to false is left for the
+    read-back to decide.
+    """
+    if isinstance(body, bytes):
+        try:
+            body = body.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+    if not isinstance(body, str):
+        return False
+    try:
+        parsed = json.loads(body)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("ok") is False
+
+
 def _conflicting_keys(payload):
     """Authority keys written more than once with DIFFERENT values."""
     bad = set()
@@ -840,10 +862,10 @@ def main(require_sender_identity=False):
     #
     # GOV_CALLER_GCLOUD=1 does not mint on this side of the write. The https
     # guard still runs now, before any child and before any mint. The mint and
-    # the shift call happen only after the write below succeeds, in a child
-    # this process does not wait for, so the append does not wait on gcloud.
-    # A live single-flight lock skips that spawn. Flag off is the in-process
-    # check and nothing else: no child.
+    # the shift call happen only after the read-back below confirms the row,
+    # in a child this process does not wait for, so the append does not wait
+    # on gcloud. A live single-flight lock skips that spawn. Flag off is the
+    # in-process check and nothing else: no child.
     gcloud_shadow = None
     if _gcloud_caller_requested():
         gcloud_shadow = _prepare_gcloud_shadow(row[2], row[0])
@@ -861,23 +883,25 @@ def main(require_sender_identity=False):
     outbound = {"action": "append", "secret": env["BUS_SECRET"], "title": TITLE, "sheetRow": row}
     if require_sender_identity:
         outbound = with_sender_token(outbound, require_metadata=True)
-    wrote = False
+    # A fetch return is not proof the row landed. An ok:false body is a bus
+    # rejection, and an exception is not proof either. The child starts only
+    # on the read-back success path below, and only when this body was not a
+    # rejection. An ok=false body, a failed or unconfirmed read-back, or an
+    # exception spawns nothing.
+    append_accepted = False
     try:
         body = fetch(env["BUS_URL"], outbound, tries=1)
-        wrote = True
+        append_accepted = not _append_body_rejected(body)
         if require_sender_identity:
             print("APPEND response received (authenticated request; body not logged)")
         else:
             print("APPEND response:", body[:300])
     except Exception as exc:  # noqa: BLE001 - the transport failure is not the answer
+        append_accepted = False
         # An authenticated transport error/response may echo the credential sent.
         print("APPEND raised %s" % type(exc).__name__ if require_sender_identity
               else "APPEND raised %s: %s" % (type(exc).__name__, exc))
         print("This does NOT mean the row is absent. Reading back to find out.")
-    # The row is on the board only when fetch returned. The child mints after
-    # that, and this process does not wait for it. A failed write spawns nothing.
-    if wrote and gcloud_shadow is not None:
-        _spawn_shadow_child(gcloud_shadow)
 
     if fitted.get("deferred"):
         try:
@@ -924,6 +948,11 @@ def main(require_sender_identity=False):
             print("READ-BACK OK: row present exactly once, %d cells" % len(r))
             print("  ts=%s from=%s cat=%s tag=%s" % (r[1], r[2], r[6], r[7]))
             print("  payload starts: %s" % str(r[5])[:80])
+            # One exact Row_ID match is the confirmation that the row landed.
+            # This is the only place the gcloud child starts. The process does
+            # not wait for it. A rejected body never reaches this as accepted.
+            if append_accepted and gcloud_shadow is not None:
+                _spawn_shadow_child(gcloud_shadow)
             return
         if len(hits) > 1:
             print("READ-BACK: DUPLICATE — %d copies of %s are on the board." % (len(hits), spec["row_id"]))
