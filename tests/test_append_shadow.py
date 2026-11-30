@@ -1,9 +1,10 @@
 """Shadow governance check on the board append path.
 
 After a row is valid and before it is written, the writer may ask a referee.
-A referee that is down, slower than the 2s budget, or returns HTTP 500 must
-leave the append's own output and the written row byte-for-byte identical to
-a run that skips the call, and must not print the bearer token.
+A referee that is down, slower than the 2s budget, or returns HTTP 500,
+400, or 403 must leave the append's own output and the written row
+byte-for-byte identical to a run that skips the call, and must not print
+the bearer token. 400 and 403 are logged as verdict=unavailable.
 
 A referee URL whose scheme is not https is refused before a token is minted
 and before any call is made. The append still succeeds.
@@ -24,6 +25,7 @@ Run: python3 tests/test_append_shadow.py
 """
 import base64
 import datetime
+import hashlib
 import io
 import json
 import os
@@ -146,6 +148,9 @@ class _Stub(BaseHTTPRequestHandler):
                     "access": ACCESS_TOKEN,
                 }))
                 return
+            if self.server.mode in ("400", "403"):
+                self._reply(int(self.server.mode), json.dumps({"error": "refused"}))
+                return
             self._reply(200, json.dumps({"verdict": "allow"}))
             return
         self._reply(404, "{}")
@@ -169,8 +174,12 @@ class ShadowAppend(unittest.TestCase):
         self._env = {
             "GOV_REFEREE_URL": os.environ.get("GOV_REFEREE_URL"),
             "GOV_CALLER_SA": os.environ.get("GOV_CALLER_SA"),
+            "GOV_CALLER_AGENT": os.environ.get("GOV_CALLER_AGENT"),
+            "GOV_INSTANCE_TAG": os.environ.get("GOV_INSTANCE_TAG"),
             "BOARD_SPILL_URI": os.environ.get("BOARD_SPILL_URI"),
         }
+        os.environ.pop("GOV_CALLER_AGENT", None)
+        os.environ.pop("GOV_INSTANCE_TAG", None)
         self.spill = tempfile.TemporaryDirectory()
         os.environ["BOARD_SPILL_URI"] = self.spill.name
         fd, self.row_path = tempfile.mkstemp(suffix=".json")
@@ -212,7 +221,7 @@ class ShadowAppend(unittest.TestCase):
     def exercise(self, mode, calls=1):
         append_mod._clear_id_token_cache()
         server = _Server(_Stub)
-        server.mode = mode if mode in ("500", "slow", "slow-mint") else "ok"
+        server.mode = mode if mode in ("500", "400", "403", "slow", "slow-mint") else "ok"
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.assertTrue(server.ready.wait(2), "stub did not start")
@@ -225,7 +234,7 @@ class ShadowAppend(unittest.TestCase):
         referee = None
         if mode == "down":
             referee = "https://127.0.0.1:%d" % held.getsockname()[1]
-        elif mode in ("slow", "500", "ok", "slow-mint"):
+        elif mode in ("slow", "500", "400", "403", "ok", "slow-mint"):
             referee = "https://%s:%d" % (host, port)
         elif mode == "cleartext":
             referee = "http://127.0.0.1:%d" % held.getsockname()[1]
@@ -347,11 +356,74 @@ class ShadowAppend(unittest.TestCase):
         self.assertLess(got.elapsed, MAX_ELAPSED)
         shift = [hit for hit in got.seen if hit["path"] == "/v1/shift"]
         self.assertEqual(1, len(shift))
-        self.assertEqual(
-            {"agent": SOURCE, "action": "board_append", "target": ROW_ID},
-            json.loads(shift[0]["body"]),
-        )
+        self.assertEqual(_shift_body(), json.loads(shift[0]["body"]))
         self.assertEqual("Bearer " + ID_TOKEN, shift[0]["authorization"])
+
+    def test_shift_body_is_the_client_shift_shape(self):
+        got = self.exercise("ok")
+        shift = [hit for hit in got.seen if hit["path"] == "/v1/shift"]
+        self.assertEqual(1, len(shift))
+        self.assertEqual(_shift_body(), json.loads(shift[0]["body"]))
+        self.assertEqual(b"shadow-check verdict=allow\n", got.stderr)
+
+    def test_gov_caller_agent_overrides_the_mapped_agent(self):
+        os.environ["GOV_CALLER_AGENT"] = "desk-writer"
+        got = self.exercise("ok")
+        shift = [hit for hit in got.seen if hit["path"] == "/v1/shift"]
+        self.assertEqual(1, len(shift))
+        self.assertEqual(_shift_body("desk-writer"), json.loads(shift[0]["body"]))
+
+    def test_request_body_for_own_wrong_and_blank_instance_tag(self):
+        # GOV_INSTANCE_TAG == source_tag is true. A different tag is false.
+        # Unset or blank omits the key, so context is empty.
+        cases = (
+            ("own", SOURCE, True),
+            ("wrong", "other-instance", False),
+            ("padded", SOURCE + " ", False),
+            ("unset", None, None),
+            ("blank", "", None),
+            ("blank-ws", "   ", None),
+        )
+        for name, tag, matches in cases:
+            with self.subTest(name=name):
+                if tag is None:
+                    os.environ.pop("GOV_INSTANCE_TAG", None)
+                else:
+                    os.environ["GOV_INSTANCE_TAG"] = tag
+                got = self.exercise("ok")
+                shift = [hit for hit in got.seen if hit["path"] == "/v1/shift"]
+                self.assertEqual(1, len(shift))
+                body = json.loads(shift[0]["body"])
+                self.assertEqual(_shift_body(matches=matches), body)
+                self.assertEqual(
+                    ["agent", "action", "target", "payload_sha256", "context"],
+                    list(body["request"].keys()),
+                )
+                if matches is None:
+                    self.assertEqual({}, body["request"]["context"])
+                else:
+                    self.assertEqual(
+                        {"sender_tag_matches_instance": matches},
+                        body["request"]["context"],
+                    )
+
+    def test_http_400_matches_a_skipped_call(self):
+        skipped = self.exercise(None)
+        got = self.exercise("400")
+        self.assert_unchanged(skipped, got)
+        self.assertLess(got.elapsed, MAX_ELAPSED)
+        shift = [hit for hit in got.seen if hit["path"] == "/v1/shift"]
+        self.assertEqual(1, len(shift))
+        self.assertEqual(_shift_body(), json.loads(shift[0]["body"]))
+
+    def test_http_403_matches_a_skipped_call(self):
+        skipped = self.exercise(None)
+        got = self.exercise("403")
+        self.assert_unchanged(skipped, got)
+        self.assertLess(got.elapsed, MAX_ELAPSED)
+        shift = [hit for hit in got.seen if hit["path"] == "/v1/shift"]
+        self.assertEqual(1, len(shift))
+        self.assertEqual(_shift_body(), json.loads(shift[0]["body"]))
 
     def test_http_url_mints_no_token_and_makes_no_call(self):
         skipped = self.exercise(None)
@@ -446,6 +518,28 @@ class ShadowAppend(unittest.TestCase):
         self.assertEqual(
             append_mod._ID_TOKEN_LIFETIME_S,
             append_mod._id_token_lifetime(_token_expiring_in(3 * 3600), time.time()))
+
+
+def _shift_body(agent="board-append", matches=None):
+    """The Client.shift body. The request object is exactly five keys.
+
+    matches is True or False for sender_tag_matches_instance. None omits the
+    key, which is the unset or blank GOV_INSTANCE_TAG case.
+    """
+    context = {}
+    if matches is not None:
+        context["sender_tag_matches_instance"] = matches
+    return {
+        "request": {
+            "agent": agent,
+            "action": "append_board_row",
+            "target": ROW_ID,
+            "payload_sha256": hashlib.sha256(PAYLOAD.encode("utf-8")).hexdigest(),
+            "context": context,
+        },
+        "room": "fleet",
+        "epoch": "0",
+    }
 
 
 def _token_expiring_in(seconds):
