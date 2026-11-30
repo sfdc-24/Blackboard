@@ -11,6 +11,8 @@ import datetime
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -346,6 +348,258 @@ def _shadow_check(source_tag, row_id):
         return
 
 
+# Opt-in laptop mint. Off unless GOV_CALLER_GCLOUD is exactly "1", and when it
+# is off the in-process metadata path above is the whole check. When it is on,
+# the https guard still runs in this process before any mint. The mint itself
+# and the 2s shift call run in a detached child after the board write succeeds,
+# so a slow gcloud cannot hold the append. The child request travels on stdin,
+# never on argv. The token is gcloud's stdout: it is not printed, logged,
+# written to disk, or placed in another process's argv.
+_SHADOW_CHILD_ARG = "--shadow-child"
+_GCLOUD_MINT_TIMEOUT_S = 60
+
+
+def _gcloud_caller_requested():
+    """True only for GOV_CALLER_GCLOUD=1. Unset, empty, and every other value are off."""
+    return os.environ.get("GOV_CALLER_GCLOUD", "").strip() == "1"
+
+
+def _metadata_server_available(deadline):
+    """True when the metadata server returns a usable access token.
+
+    The token is not returned. A caller that only needs to know whether the
+    server is up must not be handed a credential it could log or forward.
+    Unreachable, non-200, and a body that is not an access token are all
+    unavailable.
+    """
+    try:
+        status, raw = _open(
+            urllib.request.Request(
+                _METADATA_TOKEN_URL,
+                headers={"Metadata-Flavor": "Google"},
+            ),
+            _budget(deadline),
+        )
+        if status != 200 or not raw:
+            return False
+        access = json.loads(raw.decode("utf-8")).get("access_token")
+    except Exception:
+        return False
+    if not isinstance(access, str) or not access.strip():
+        return False
+    if len(access) > _SHADOW_BODY_MAX or any(ch.isspace() for ch in access):
+        return False
+    return True
+
+
+def _gcloud_prefix():
+    """How to start gcloud. An argument-list prefix, never a shell.
+
+    POSIX runs the `gcloud` executable on PATH. Windows CreateProcess will not
+    start a .cmd or .bat, so a gcloud.py next to gcloud.cmd (the test shim, or
+    a launcher dropped beside the SDK wrapper) or the Cloud SDK's lib/gcloud.py
+    is started with this interpreter. A Win32 gcloud.exe is run directly.
+    """
+    if os.name != "nt":
+        return [shutil.which("gcloud") or "gcloud"]
+    batch = shutil.which("gcloud.cmd") or shutil.which("gcloud.bat")
+    if batch:
+        folder = os.path.dirname(batch)
+        beside = os.path.join(folder, "gcloud.py")
+        lib = os.path.normpath(os.path.join(folder, os.pardir, "lib", "gcloud.py"))
+        for candidate in (beside, lib):
+            if os.path.isfile(candidate):
+                return [sys.executable, candidate]
+        exe = shutil.which("gcloud.exe")
+        if exe:
+            return [exe]
+        return [batch]
+    py = shutil.which("gcloud.py")
+    if py:
+        return [sys.executable, py]
+    exe = shutil.which("gcloud.exe") or shutil.which("gcloud")
+    return [exe or "gcloud"]
+
+
+def _gcloud_argv(account, audience):
+    """The impersonation command. The token is not an argument; gcloud prints it."""
+    return _gcloud_prefix() + [
+        "auth",
+        "print-identity-token",
+        "--impersonate-service-account=" + account,
+        "--audiences=" + audience,
+        "--include-email",
+    ]
+
+
+def _mint_id_token_gcloud(audience):
+    """One identity token from gcloud, or a fixed error that does not carry it.
+
+    shell stays false. stderr is discarded. stdout is read and then dropped;
+    it is never printed, logged, or written to a file. A timeout's captured
+    stdout is cleared before the fixed error is raised, so the credential
+    cannot ride out in the exception.
+    """
+    if not _gcloud_caller_requested():
+        raise RuntimeError("caller identity unavailable")
+    if not _referee_is_https(audience):
+        raise RuntimeError("referee url refused")
+    account = os.environ.get("GOV_CALLER_SA", "").strip()
+    if not account:
+        raise RuntimeError("caller identity unavailable")
+    try:
+        done = subprocess.run(
+            _gcloud_argv(account, audience),
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=_GCLOUD_MINT_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        exc.stdout = None
+        exc.stderr = None
+        raise RuntimeError("id token unavailable") from None
+    except Exception:
+        raise RuntimeError("id token unavailable") from None
+    raw = done.stdout or b""
+    done.stdout = b""
+    if done.returncode != 0:
+        raise RuntimeError("id token unavailable")
+    try:
+        token = raw.decode("ascii").strip()
+    except Exception:
+        raise RuntimeError("id token unavailable") from None
+    if (token.count(".") != 2 or not token or len(token) > _SHADOW_BODY_MAX
+            or any(ch.isspace() for ch in token)):
+        raise RuntimeError("id token unavailable")
+    return token
+
+
+def _mint_shadow_token(referee):
+    """Metadata first. gcloud only when that server is unavailable and the flag is on.
+
+    An http referee is refused here as well, before either mint. The token is
+    returned to the shift call and nowhere else.
+    """
+    if not _referee_is_https(referee):
+        return None
+    if _metadata_server_available(time.monotonic() + _SHADOW_TIMEOUT_S):
+        try:
+            return _mint_id_token(referee, time.monotonic() + _SHADOW_TIMEOUT_S)
+        except Exception:
+            return None
+    if not _gcloud_caller_requested():
+        return None
+    try:
+        return _mint_id_token_gcloud(referee)
+    except Exception:
+        return None
+
+
+def _prepare_gcloud_shadow(source_tag, row_id):
+    """The child request, or None. Does not mint and does not spawn.
+
+    Unset GOV_REFEREE_URL skips with no log line, matching the in-process
+    check. A URL that is not https is refused before any child exists.
+    """
+    try:
+        referee = os.environ.get("GOV_REFEREE_URL", "").strip().rstrip("/")
+        if not referee:
+            return None
+        if not _referee_is_https(referee):
+            print("shadow-check verdict=skipped", file=sys.stderr)
+            return None
+        return {
+            "referee": referee,
+            "source_tag": str(source_tag),
+            "row_id": str(row_id),
+        }
+    except Exception:
+        return None
+
+
+def _spawn_shadow_child(request):
+    """Start the detached shadow child and return without waiting for it.
+
+    The request bytes go to stdin. argv is only the interpreter, this file,
+    and a mode flag. On Windows the child is created with CREATE_NO_WINDOW |
+    DETACHED_PROCESS. On POSIX it is a new session. Its stdout and stderr are
+    discarded so nothing it prints can join the append's output.
+    """
+    try:
+        payload = json.dumps(request, separators=(",", ":")).encode("utf-8")
+    except Exception:
+        print("shadow-check verdict=unavailable", file=sys.stderr)
+        return
+    argv = [sys.executable, os.path.abspath(__file__), _SHADOW_CHILD_ARG]
+    kwargs = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "shell": False,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = (
+            subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
+        )
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(argv, **kwargs)
+    except Exception:
+        print("shadow-check verdict=unavailable", file=sys.stderr)
+        return
+    try:
+        proc.stdin.write(payload)
+        proc.stdin.flush()
+        proc.stdin.close()
+    except Exception:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        print("shadow-check verdict=unavailable", file=sys.stderr)
+
+
+def _shadow_child_main():
+    """Read one shadow request from stdin, mint, call, exit.
+
+    The https guard runs before either mint. Nothing is printed: the token
+    must not reach stdout, stderr, or a file, and the parent has already
+    moved on.
+    """
+    try:
+        raw = sys.stdin.buffer.read(_SHADOW_BODY_MAX + 1)
+        if not raw or len(raw) > _SHADOW_BODY_MAX:
+            return
+        req = json.loads(raw.decode("utf-8"))
+        if not isinstance(req, dict):
+            return
+        referee = req.get("referee")
+        source_tag = req.get("source_tag")
+        row_id = req.get("row_id")
+        if (not isinstance(referee, str) or not isinstance(source_tag, str)
+                or not isinstance(row_id, str)):
+            return
+        referee = referee.strip().rstrip("/")
+        if not _referee_is_https(referee):
+            return
+        token = _mint_shadow_token(referee)
+        if not token:
+            return
+        deadline = time.monotonic() + _SHADOW_TIMEOUT_S
+        _shadow_post(referee, source_tag, row_id, deadline, token)
+    except Exception:
+        return
+
+
 def _conflicting_keys(payload):
     """Authority keys written more than once with DIFFERENT values."""
     bad = set()
@@ -447,7 +701,17 @@ def main(require_sender_identity=False):
     # a slow one, a 500, or a mint failure logs a verdict and falls through.
     # This call does not receive `row`, so it cannot rewrite the bytes that
     # are about to be written.
-    _shadow_check(row[2], row[0])
+    #
+    # GOV_CALLER_GCLOUD=1 does not mint on this side of the write. The https
+    # guard still runs now, before any child and before any mint. The mint and
+    # the shift call happen only after the write below succeeds, in a detached
+    # child, so the append does not wait on gcloud. Flag off is the in-process
+    # check and nothing else: no child.
+    gcloud_shadow = None
+    if _gcloud_caller_requested():
+        gcloud_shadow = _prepare_gcloud_shadow(row[2], row[0])
+    else:
+        _shadow_check(row[2], row[0])
     # tries=1 is deliberately explicit even though fetch() now enforces the same
     # rule for every append. The v1 bus does not dedup, and a googleusercontent
     # 404 on the redirect hop can be raised client-side AFTER the row has already
@@ -460,8 +724,10 @@ def main(require_sender_identity=False):
     outbound = {"action": "append", "secret": env["BUS_SECRET"], "title": TITLE, "sheetRow": row}
     if require_sender_identity:
         outbound = with_sender_token(outbound, require_metadata=True)
+    wrote = False
     try:
         body = fetch(env["BUS_URL"], outbound, tries=1)
+        wrote = True
         if require_sender_identity:
             print("APPEND response received (authenticated request; body not logged)")
         else:
@@ -471,6 +737,10 @@ def main(require_sender_identity=False):
         print("APPEND raised %s" % type(exc).__name__ if require_sender_identity
               else "APPEND raised %s: %s" % (type(exc).__name__, exc))
         print("This does NOT mean the row is absent. Reading back to find out.")
+    # The row is on the board only when fetch returned. The child mints after
+    # that, and this process does not wait for it. A failed write spawns nothing.
+    if wrote and gcloud_shadow is not None:
+        _spawn_shadow_child(gcloud_shadow)
 
     if fitted.get("deferred"):
         try:
@@ -529,4 +799,7 @@ def main(require_sender_identity=False):
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 2 and sys.argv[1] == _SHADOW_CHILD_ARG:
+        _shadow_child_main()
+    else:
+        main()
