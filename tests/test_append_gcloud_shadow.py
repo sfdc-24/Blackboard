@@ -478,7 +478,10 @@ class _GcloudAppend(unittest.TestCase):
         self.assertIs(seen["kwargs"]["shell"], False)
         self.assertIs(seen["kwargs"]["stderr"], subprocess.DEVNULL)
         self.assertIs(seen["kwargs"]["stdin"], subprocess.DEVNULL)
-        self.assertNotIn("creationflags", seen["kwargs"])
+        if os.name == "nt":                                  # no console window for gcloud on Windows
+            self.assertEqual(subprocess.CREATE_NO_WINDOW, seen["kwargs"].get("creationflags"))
+        else:
+            self.assertNotIn("creationflags", seen["kwargs"])
         self.assertNotIn(TOKEN, json.dumps(seen["argv"]))
 
     def test_spawn_and_gcloud_creationflags_on_nt(self):
