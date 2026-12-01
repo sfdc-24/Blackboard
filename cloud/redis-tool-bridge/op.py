@@ -173,7 +173,8 @@ CALLERS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "callers
 MEMBERS = ("op", "key", "field", "val", "enc", "count", "after", "expect", "author", "request")
 # The ops that change nothing a caller owns. A failure inside one of these changed nothing; a failure
 # inside any other op is an unknown outcome. Restated from redis_gov.OPS_READ and held equal by a test.
-READS = ("get", "hgetall", "xrange")
+# hget is one hash field, whole, still inside the key's value cap. hgetall stays a preview.
+READS = ("get", "hgetall", "hget", "xrange")
 # What a caller is FOR: its line in callers.json says, and a line that says anything else maps nobody.
 FLEET, CHAIR, PROBE, DOORBELL = "fleet-agent", "chair", "probe", "doorbell"
 PURPOSES = (FLEET, CHAIR, PROBE, DOORBELL)

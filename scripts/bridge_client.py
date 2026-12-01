@@ -147,7 +147,7 @@ MINT_TIMEOUT = 60
 BUSY_RETRY_SECONDS = 5     # how long to wait after a 429 busy that named no time (op.py WAIT_RETRY_SECONDS)
 BUSY_RETRY_MAX = 60        # and never longer than this, whatever the answer said
 # redis_gov.OPS_READ, restated: asking one of these twice changes nothing a caller owns.
-READS = ("get", "hgetall", "xrange", "xwait")   # xwait blocks on the caller's own lane; it is a read
+READS = ("get", "hgetall", "hget", "xrange", "xwait")   # xwait blocks on the caller's own lane; it is a read
 # redis_gov.PREVIEW_CHARS and redis_gov.preview(), restated and held equal by a test: how a read shows
 # a stored value. The journal hashes this form so a reconciliation can match what it reads.
 PREVIEW_CHARS = 200
