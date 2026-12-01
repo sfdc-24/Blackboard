@@ -151,8 +151,8 @@ function handleAppend_(body, cfg) {
   }
 
   // `response` is set on every path below instead of returning directly, and `ringRow` is set
-  // only when a sheetRow actually landed on the sheet. Both are read AFTER the finally block, so
-  // the shadow referee check and the W1 grok ring run strictly after lock.releaseLock().
+  // only when a sheetRow actually landed on the sheet. The shadow check only enqueues while
+  // this lock is still held. The grok ring runs after releaseLock and does not wait on the referee.
   let response;
   let ringRow = null;
   try {
@@ -183,6 +183,9 @@ function handleAppend_(body, cfg) {
         } else {
           sheet.appendRow(row);
           if (Array.isArray(body.sheetRow)) ringRow = row;
+          if (ringRow) {
+            try { shadowEnqueue_(ringRow); } catch (err) { /* the row is already on the sheet */ }
+          }
           if (Array.isArray(body.sheetRow)) {
             const trigger = maybeTriggerWorker_(body.sheetRow);
             if (trigger !== 'off' && trigger !== 'not-a-request') {
@@ -206,11 +209,7 @@ function handleAppend_(body, cfg) {
     lock.releaseLock();
   }
 
-  // Shadow referee check, then the grok ring. Both are outside the lock and neither may change
-  // `response`. The check runs only for a sheet row that actually landed.
-  if (ringRow) {
-    try { shadowCheckAppend_(ringRow); } catch (err) { /* fail open: the row is already on the sheet */ }
-  }
+  // The enqueue above is cache only. The ring is not behind a referee call.
   if (ringRow) {
     try { maybeRingGrok_(ringRow); } catch (err) { /* the append already succeeded; never surface this */ }
   }
@@ -278,40 +277,49 @@ function maybeRingGrok_(row) {
 
 // ---- SHADOW REFEREE CHECK ------------------------------------------------
 //
-// Option 1. Every sheet row that lands is checked the way scripts/append.py
-// checks one: shadow only. Script Properties GOV_REFEREE_URL and GOV_CALLER_SA
-// name the referee and the caller service account. Both are required; without
-// either, the check stays silent. GOV_HOOK of 0, off, false, or no turns it
-// off. Anything else, including an unset property, leaves it on.
+// Option 1. A sheet row that lands is checked the way scripts/append.py checks
+// one: shadow only. handleAppend_ does not call the referee and does not mint
+// a token. It writes one cache record and returns. drainShadowQueue, on a
+// one-minute trigger, sends the record. The append and the grok ring do not
+// wait on either call.
 //
-// ScriptApp.getOAuthToken() calls IAM Credentials generateIdToken for that
-// account. The audience is the referee URL and includeEmail is true. The ID
-// token is kept in the script cache for 50 minutes so the next append does
-// not mint again. The shift POST uses the cached token.
+// Script Properties GOV_REFEREE_URL and GOV_CALLER_SA name the referee and the
+// caller service account. Both are required; without either, nothing is
+// queued. GOV_HOOK of 0, off, false, or no turns the check off. Anything else,
+// including an unset property, leaves it on. The gateway does not read
+// GOV_CALLER_AGENT. It does not read an instance tag: the gateway is not one
+// writer, so context is actor only.
 //
-// request.agent is board-append. context.actor is the row's Source_Tag
-// (column C). A blank tag, or one longer than 128 characters, omits actor.
-// The rest of the body matches append.py: action append_board_row, target
-// the row id, payload_sha256 of column F, room fleet, epoch 0.
-// GOV_INSTANCE_TAG, when set, adds context.sender_tag_matches_instance the
-// same way append.py does. The gateway does not read GOV_CALLER_AGENT.
+// The queued record is {id, tag, sha}: column A, column C, and the sha256 of
+// column F. The drain posts the same shift body as before. request.agent is
+// board-append. context.actor is the stored Source_Tag. A blank tag, or one
+// longer than 128 characters, omits actor. action is append_board_row, target
+// is the row id, payload_sha256 is the stored hash, room is fleet, epoch is 0.
 //
-// Fail-open. The mint and the shift share a 2 second wall-clock cap. A cache
-// hit gives the whole cap to the shift. A miss gives the mint at most 1
-// second and the shift whatever whole second is left. A timeout, a non-2xx,
-// a bad URL, or a mint failure is one verdict line and does not change the
-// row or the response. Error bodies are not read: a referee can echo the
-// bearer token. Nothing here is logged except the verdict word.
+// ScriptApp.getOAuthToken() calls IAM Credentials generateIdToken for the
+// caller account. The audience is the referee URL and includeEmail is true.
+// The ID token is kept in the script cache for 50 minutes. The shift POST
+// uses the cached token.
+//
+// Fail-open. A bad record, a mint failure, a non-2xx, or a throw is dropped
+// and logged as one word. It is not put back on the queue. Error bodies are
+// not read: a referee can echo the bearer token. Nothing else is logged.
 
-const SHADOW_TIMEOUT_MS = 2000;
 const SHADOW_TOKEN_TTL_S = 50 * 60;
+const SHADOW_QUEUE_TTL_S = 21600;
+const SHADOW_BATCH = 8;
+const SHADOW_QUEUE_MAX = 40;
 const SHADOW_ACTOR_MAX = 128;
+const SHADOW_ID_MAX = 256;
+const SHADOW_TAG_STORE_MAX = 129;
 const SHADOW_BODY_MAX = 16384;
 const SHADOW_ROOM = 'fleet';
 const SHADOW_EPOCH = '0';
 const SHADOW_AGENT = 'board-append';
+const SHADOW_QUEUE_KEY = 'shadow-queue';
 const SHADOW_IAM_PREFIX = 'https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/';
 const SHADOW_VERDICT_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const SHADOW_SHA_RE = /^[0-9a-f]{64}$/;
 const SHADOW_OFF_VALUES = { '0': true, 'off': true, 'false': true, 'no': true };
 
 function shadowHookOff_(value) {
@@ -322,7 +330,7 @@ function shadowHookOff_(value) {
 
 function shadowNormalizeReferee_(raw) {
   if (raw == null) return '';
-  return String(raw).trim().replace(/\/+$/, '').replace(/^https:/i, 'https:').replace(/^http:/i, 'http:');
+  return String(raw).trim().replace(/\/+$/, '');
 }
 
 function shadowAccount_(raw) {
@@ -337,9 +345,9 @@ function shadowRefereeIsHttps_(referee) {
   return !!(m && m[1] && m[1].indexOf('@') === -1);
 }
 
-function shadowLogVerdict_(verdict) {
+function shadowLog_(verdict) {
   const word = (typeof verdict === 'string' && SHADOW_VERDICT_RE.test(verdict)) ? verdict : 'unavailable';
-  console.log('shadow-check verdict=' + word);
+  console.log(word);
 }
 
 function sha256Hex_(text) {
@@ -359,26 +367,184 @@ function shadowCell_(row, index) {
   return String(row[index]);
 }
 
-function shadowContext_(sourceTag, instanceTag) {
+function shadowSettings_() {
+  const props = PropertiesService.getScriptProperties();
+  if (shadowHookOff_(props.getProperty('GOV_HOOK'))) return { state: 'off' };
+  const referee = shadowNormalizeReferee_(props.getProperty('GOV_REFEREE_URL'));
+  const account = shadowAccount_(props.getProperty('GOV_CALLER_SA'));
+  if (!referee || !account) return { state: 'off' };
+  if (!shadowRefereeIsHttps_(referee)) return { state: 'skipped' };
+  return { state: 'on', referee: referee, account: account };
+}
+
+function shadowRecord_(row) {
+  const id = shadowCell_(row, 0);
+  if (id.length > SHADOW_ID_MAX) return null;
+  let tag = shadowCell_(row, 2);
+  if (tag.length > SHADOW_TAG_STORE_MAX) tag = tag.slice(0, SHADOW_TAG_STORE_MAX);
+  const sha = sha256Hex_(shadowCell_(row, 5));
+  if (!SHADOW_SHA_RE.test(sha)) return null;
+  return { id: id, tag: tag, sha: sha };
+}
+
+function shadowRecordOk_(record) {
+  return !!record
+    && typeof record.id === 'string'
+    && record.id.length <= SHADOW_ID_MAX
+    && typeof record.tag === 'string'
+    && record.tag.length <= SHADOW_TAG_STORE_MAX
+    && typeof record.sha === 'string'
+    && SHADOW_SHA_RE.test(record.sha);
+}
+
+function shadowReadQueue_() {
+  try {
+    const raw = CacheService.getScriptCache().get(SHADOW_QUEUE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+function shadowWriteQueue_(queue) {
+  const cache = CacheService.getScriptCache();
+  if (!queue || !queue.length) {
+    cache.remove(SHADOW_QUEUE_KEY);
+    return;
+  }
+  cache.put(SHADOW_QUEUE_KEY, JSON.stringify(queue), SHADOW_QUEUE_TTL_S);
+}
+
+function shadowEnqueue_(row) {
+  try {
+    const settings = shadowSettings_();
+    if (settings.state === 'off') return;
+    if (settings.state !== 'on') {
+      shadowLog_('skipped');
+      return;
+    }
+    const record = shadowRecord_(row);
+    if (!record) {
+      shadowLog_('unavailable');
+      return;
+    }
+    let queue = shadowReadQueue_();
+    if (queue === null) {
+      shadowLog_('unavailable');
+      queue = [];
+    }
+    if (queue.length >= SHADOW_QUEUE_MAX) {
+      shadowLog_('unavailable');
+      return;
+    }
+    queue.push(record);
+    shadowWriteQueue_(queue);
+  } catch (err) {
+    shadowLog_('unavailable');
+  }
+}
+
+// Takes one batch off the queue. The script lock covers only that read and
+// write. The caller sends after the lock is released, so an append is not
+// held behind the referee. A second drain cannot see a batch already taken.
+function shadowTakeBatch_() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return null;
+  try {
+    const settings = shadowSettings_();
+    let queue = shadowReadQueue_();
+    if (queue === null) {
+      shadowWriteQueue_([]);
+      shadowLog_('unavailable');
+      return null;
+    }
+    if (!queue.length) return null;
+    if (settings.state !== 'on') {
+      shadowWriteQueue_([]);
+      return settings;
+    }
+    const batch = queue.slice(0, SHADOW_BATCH);
+    shadowWriteQueue_(queue.slice(SHADOW_BATCH));
+    return {
+      state: 'on',
+      referee: settings.referee,
+      account: settings.account,
+      batch: batch,
+    };
+  } catch (err) {
+    shadowLog_('unavailable');
+    return null;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function drainShadowQueue() {
+  let taken;
+  try {
+    taken = shadowTakeBatch_();
+  } catch (err) {
+    shadowLog_('unavailable');
+    return;
+  }
+  if (!taken || taken.state !== 'on') {
+    if (taken && taken.state === 'skipped') shadowLog_('skipped');
+    return;
+  }
+  const ready = [];
+  for (let i = 0; i < taken.batch.length; i++) {
+    if (shadowRecordOk_(taken.batch[i])) ready.push(taken.batch[i]);
+    else shadowLog_('unavailable');
+  }
+  if (!ready.length) return;
+  let token = '';
+  try {
+    token = shadowCachedToken_(taken.account, taken.referee);
+    if (!token) token = shadowMintToken_(taken.account, taken.referee);
+  } catch (err) {
+    token = '';
+  }
+  if (!token) {
+    shadowLog_('unavailable');
+    return;
+  }
+  for (let i = 0; i < ready.length; i++) {
+    try {
+      shadowLog_(shadowPost_(taken.referee, ready[i], token));
+    } catch (err) {
+      shadowLog_('unavailable');
+    }
+  }
+}
+
+// Run by hand once, as the same account the web app deploys as. Nothing in
+// this file calls it. A second run does not add a second trigger.
+function installShadowDrainTrigger() {
+  const handler = 'drainShadowQueue';
+  const have = ScriptApp.getProjectTriggers();
+  for (let i = 0; i < have.length; i++) {
+    if (have[i].getHandlerFunction() === handler) return;
+  }
+  ScriptApp.newTrigger(handler).timeBased().everyMinutes(1).create();
+}
+
+function shadowContext_(sourceTag) {
   const context = {};
   if (typeof sourceTag === 'string' && sourceTag.trim() && sourceTag.length <= SHADOW_ACTOR_MAX) {
     context.actor = sourceTag;
   }
-  if (instanceTag == null) return context;
-  const tag = String(instanceTag);
-  if (tag.trim() === '') return context;
-  context.sender_tag_matches_instance = tag === sourceTag;
   return context;
 }
 
-function shadowRequest_(row, instanceTag) {
-  const sourceTag = shadowCell_(row, 2);
+function shadowRequest_(record) {
   return {
     agent: SHADOW_AGENT,
     action: 'append_board_row',
-    target: shadowCell_(row, 0),
-    payload_sha256: sha256Hex_(shadowCell_(row, 5)),
-    context: shadowContext_(sourceTag, instanceTag),
+    target: record.id,
+    payload_sha256: record.sha,
+    context: shadowContext_(record.tag),
   };
 }
 
@@ -397,15 +563,10 @@ function shadowCacheKey_(account, audience) {
   return 'shadow-id-token-' + sha256Hex_(account + '\n' + audience);
 }
 
-function shadowFetch_(url, options, timeoutSeconds) {
-  const seconds = timeoutSeconds >= 2 ? 2 : 1;
-  if (!(timeoutSeconds >= 1)) {
-    throw new Error('shadow-timeout');
-  }
+function shadowFetch_(url, options) {
   const opts = options || {};
   opts.muteHttpExceptions = true;
   opts.followRedirects = false;
-  opts.timeoutSeconds = seconds;
   return UrlFetchApp.fetch(url, opts);
 }
 
@@ -421,7 +582,7 @@ function shadowCachedToken_(account, audience) {
 function shadowStoreToken_(account, audience, token) {
   try {
     CacheService.getScriptCache().put(shadowCacheKey_(account, audience), token, SHADOW_TOKEN_TTL_S);
-  } catch (err) { /* this append can still use the token */ }
+  } catch (err) { /* this drain can still use the token */ }
 }
 
 function shadowMintToken_(account, audience) {
@@ -432,7 +593,7 @@ function shadowMintToken_(account, audience) {
     contentType: 'application/json',
     payload: JSON.stringify({ audience: audience, includeEmail: true }),
     headers: { Authorization: 'Bearer ' + access },
-  }, 1);
+  });
   const code = Number(resp.getResponseCode());
   if (!(code >= 200 && code < 300)) return '';
   let parsed;
@@ -443,17 +604,17 @@ function shadowMintToken_(account, audience) {
   return token;
 }
 
-function shadowPost_(referee, row, token, instanceTag, timeoutSeconds) {
+function shadowPost_(referee, record, token) {
   const resp = shadowFetch_(referee + '/v1/shift', {
     method: 'post',
     contentType: 'application/json',
     payload: JSON.stringify({
-      request: shadowRequest_(row, instanceTag),
+      request: shadowRequest_(record),
       room: SHADOW_ROOM,
       epoch: SHADOW_EPOCH,
     }),
     headers: { Authorization: 'Bearer ' + token },
-  }, timeoutSeconds);
+  });
   const code = Number(resp.getResponseCode());
   if (!(code >= 200 && code < 300)) return 'unavailable';
   let text = '';
@@ -464,40 +625,6 @@ function shadowPost_(referee, row, token, instanceTag, timeoutSeconds) {
   let verdict = parsed && typeof parsed.verdict === 'string' ? parsed.verdict.trim().toLowerCase() : '';
   if (!SHADOW_VERDICT_RE.test(verdict)) return 'unavailable';
   return verdict;
-}
-
-function shadowCheckAppend_(row) {
-  try {
-    const props = PropertiesService.getScriptProperties();
-    if (shadowHookOff_(props.getProperty('GOV_HOOK'))) return;
-    const referee = shadowNormalizeReferee_(props.getProperty('GOV_REFEREE_URL'));
-    const account = shadowAccount_(props.getProperty('GOV_CALLER_SA'));
-    if (!referee || !account) return;
-    if (!shadowRefereeIsHttps_(referee)) {
-      shadowLogVerdict_('skipped');
-      return;
-    }
-    const instanceTag = props.getProperty('GOV_INSTANCE_TAG');
-    const started = Date.now();
-    const cached = shadowCachedToken_(account, referee);
-    if (cached) {
-      shadowLogVerdict_(shadowPost_(referee, row, cached, instanceTag, 2));
-      return;
-    }
-    const token = shadowMintToken_(account, referee);
-    if (!token) {
-      shadowLogVerdict_('unavailable');
-      return;
-    }
-    const left = SHADOW_TIMEOUT_MS - (Date.now() - started);
-    if (left < 1000) {
-      shadowLogVerdict_('unavailable');
-      return;
-    }
-    shadowLogVerdict_(shadowPost_(referee, row, token, instanceTag, 1));
-  } catch (err) {
-    shadowLogVerdict_('unavailable');
-  }
 }
 
 // ---- PY-01: NO ROW TWICE ---------------------------------------------
