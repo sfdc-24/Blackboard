@@ -1,82 +1,76 @@
 # Gateway board hook
 
-Design question. The shadow check is not built.
+Option 1 is the route, and it is what the gateway does.
+
+Every sheet row that lands through `gas-bus/Code.js` `doPost` -> `handleAppend_`
+is checked by the referee in shadow mode, the same check `scripts/append.py`
+runs. Senders that never run `scripts/append.py` are covered. The check stays
+off the script lock. It does not change the row or the response.
 
 ## Where an append lands
 
 Every client of the board gateway posts `action: append` to the Apps Script
-web app in `gas-bus/Code.js`. `doPost` calls `handleAppend_`. That includes
-senders that never run `scripts/append.py`. The manifest runs the web app as
-`USER_DEPLOYING`. This repo has no Cloud Run service that accepts board
-appends. `src/bus_server.py` is a migration target, not that gateway.
+web app. The manifest runs that web app as `USER_DEPLOYING`. This repo has no
+Cloud Run service that accepts board appends. `src/bus_server.py` is a
+migration target, not that gateway.
 
-`scripts/append.py` asks the referee in shadow mode before the write. It
-mints an ID token for one caller service account, with the audience set to
-the referee URL, and posts that token to `{referee}/v1/shift`. `request.agent`
-is `board-append`, the caller the referee maps from the token. The referee
-refuses a request whose agent is anyone else. `context.actor` is the row's
-sender tag (sheet column C, `Source_Tag`). The check is on by default, turns
-off when `GOV_HOOK` is `0`, `off`, `false`, or `no`, fails open, and gives
-the call 2 seconds. The verdict is logged. It does not change the append.
+## The route
 
-## What the deployed script can mint
+Option 1. `ScriptApp.getOAuthToken()` calls IAM Credentials `generateIdToken`
+for the same caller service account `scripts/append.py` uses. The audience is
+the referee URL and `includeEmail` is true. `projects/-` in that method is
+the API's project wildcard.
 
-`ScriptApp.getIdentityToken()` takes no audience argument. It returns an
-OpenID Connect token for the effective user, and only after the manifest
-lists the `openid` scope. `gas-bus/appsscript.json` does not list `openid`.
-The token's audience is the script project's OAuth client ID. The receiving
-service has to be taught to accept that client ID. That is a different
-principal and a different audience from the token `scripts/append.py` sends,
-and this script cannot aim `getIdentityToken()` at the referee URL.
+Script Properties hold the configuration, under the names `append.py` already
+uses:
 
-`ScriptApp.getOAuthToken()` is an access token for the deploying user. The
-manifest already lists `cloud-platform`, and the script already sends that
-access token to the Cloud Run jobs API. An access token is not an ID token
-for the referee. Producing the token the referee accepts means calling IAM
-Credentials `generateIdToken` for the caller service account, with the
-audience set to the referee URL. That call succeeds only when the deploying
-user has been granted token creation on that account. The deployed script
-has no such grant.
+- `GOV_REFEREE_URL` — the referee. A trailing slash is stripped.
+- `GOV_CALLER_SA` — the caller service account.
+- `GOV_HOOK` — `0`, `off`, `false`, or `no` turns the check off. Unset, or
+  any other value, leaves it on.
+- `GOV_INSTANCE_TAG` — optional. When it is set, the request context includes
+  `sender_tag_matches_instance`, same as `append.py`.
 
-`UrlFetchApp.fetch` accepts `timeoutSeconds` (an integer; the documented
-default is 360), so a 2 second cap on one fetch is available. The missing
-piece is the token, not the clock.
+The check stays silent unless both the referee URL and the caller account are
+set. A URL whose scheme is not https is logged as `skipped` and makes no
+call. No project id, account, referee URL, or token is written into the
+source.
 
-## The question
+The ID token is stored in `CacheService.getScriptCache()` for 50 minutes. A
+later append reuses it and does not call IAM again.
 
-The deployed script cannot mint an ID token the referee will accept. Which
-identity should the gateway shadow check use?
+The shift is `POST {referee}/v1/shift`. The body matches `scripts/append.py`:
 
-1. A service-account route. The script calls IAM Credentials
-   `generateIdToken` as the deploying user, for the same caller service
-   account `scripts/append.py` uses, audience equal to the referee URL,
-   `includeEmail` true. This needs a token-creator grant on that account.
-   The deployed script does not have that grant.
-2. Teach the referee to accept `ScriptApp.getIdentityToken()`. Add the
-   `openid` scope, send the script's OAuth client ID as the audience, and
-   map the deploying user to caller agent `board-append`. The referee would
-   accept an audience other than its own URL. This script cannot set that
-   audience itself.
+- `request.agent` is `board-append`. The gateway does not read
+  `GOV_CALLER_AGENT`. The referee maps this token to that caller and refuses
+  a different agent.
+- `request.action` is `append_board_row`.
+- `request.target` is the row id, column A.
+- `request.payload_sha256` is the sha256 of the payload, column F.
+- `request.context.actor` is the row's Source_Tag, column C. A blank tag, or
+  one longer than 128 characters, omits `actor`.
+- `room` is `fleet` and `epoch` is `0`.
 
-Until one of those is ruled, a server-side check would send a token the
-referee rejects, or it would depend on an IAM grant this change cannot make.
-The append has to stay fail-open, so the check would log an unavailable
-verdict on every row and change nothing else.
+`UrlFetchApp` is called with `muteHttpExceptions` and no redirect following.
+The mint and the shift share a 2 second wall-clock cap. A cache hit gives
+that cap to the shift. A miss gives the mint 1 second and the shift 1 second,
+and skips the shift when the mint has already used the cap. A timeout, a
+non-2xx, or a mint failure is logged as `shadow-check verdict=unavailable`
+and does not block, change, or delay the append beyond the cap. Error bodies
+are not read.
 
-## Shape, once a route is ruled
+The verdict is logged. It is not written into the row and it does not change
+the response.
 
-Not implemented.
+## Why not option 2
 
-- Shadow only. One caller identity, `board-append`. `context.actor` is the
-  row's sender tag, column C. A blank tag, or one longer than 128 characters,
-  omits `actor`.
-- On by default when the ruled route has a referee URL and a caller it can
-  mint for. Off when script property `GOV_HOOK` is `0`, `off`, `false`, or
-  `no`.
-- Fail-open. A mint error, a referee URL that is not https, a timeout, a
-  non-200, or an unusable verdict is logged and leaves the append as it was.
-  The fetch stays off the script lock. The wall clock is capped at 2 seconds.
-- The verdict is logged. It is not written into the row and it does not
-  change the response.
+`ScriptApp.getIdentityToken()` takes no audience. The token it returns is for
+the script project's OAuth client, and the referee rejects any audience other
+than its own URL. That route is not used. The manifest does not gain an
+`openid` scope.
 
-This proposal adds no deploy and no data change.
+`gas-bus/appsscript.json` already lists `cloud-platform` (the scope IAM
+Credentials needs) and `script.external_request` (the scope `UrlFetchApp`
+needs). This change adds no scope.
+
+This change adds no deploy and no data change.

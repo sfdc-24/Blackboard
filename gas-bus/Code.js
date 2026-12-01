@@ -152,7 +152,7 @@ function handleAppend_(body, cfg) {
 
   // `response` is set on every path below instead of returning directly, and `ringRow` is set
   // only when a sheetRow actually landed on the sheet. Both are read AFTER the finally block, so
-  // the W1 grok ring (below) runs strictly after lock.releaseLock() — see maybeRingGrok_.
+  // the shadow referee check and the W1 grok ring run strictly after lock.releaseLock().
   let response;
   let ringRow = null;
   try {
@@ -206,9 +206,11 @@ function handleAppend_(body, cfg) {
     lock.releaseLock();
   }
 
-  // W1 / Option A (owner GO 2026-11-10 16:28 ET, CLAUDE-MOBILE-OWNER-RULING-W1-OPTION-A): ring
-  // grok's webhook on the write itself instead of waiting for the next fleet_ring poll. Deliberately
-  // outside the lock above — see maybeRingGrok_ for why — and never allowed to change `response`.
+  // Shadow referee check, then the grok ring. Both are outside the lock and neither may change
+  // `response`. The check runs only for a sheet row that actually landed.
+  if (ringRow) {
+    try { shadowCheckAppend_(ringRow); } catch (err) { /* fail open: the row is already on the sheet */ }
+  }
   if (ringRow) {
     try { maybeRingGrok_(ringRow); } catch (err) { /* the append already succeeded; never surface this */ }
   }
@@ -272,6 +274,230 @@ function maybeRingGrok_(row) {
     headers: { Authorization: 'Bearer ' + key },
     muteHttpExceptions: true,
   });
+}
+
+// ---- SHADOW REFEREE CHECK ------------------------------------------------
+//
+// Option 1. Every sheet row that lands is checked the way scripts/append.py
+// checks one: shadow only. Script Properties GOV_REFEREE_URL and GOV_CALLER_SA
+// name the referee and the caller service account. Both are required; without
+// either, the check stays silent. GOV_HOOK of 0, off, false, or no turns it
+// off. Anything else, including an unset property, leaves it on.
+//
+// ScriptApp.getOAuthToken() calls IAM Credentials generateIdToken for that
+// account. The audience is the referee URL and includeEmail is true. The ID
+// token is kept in the script cache for 50 minutes so the next append does
+// not mint again. The shift POST uses the cached token.
+//
+// request.agent is board-append. context.actor is the row's Source_Tag
+// (column C). A blank tag, or one longer than 128 characters, omits actor.
+// The rest of the body matches append.py: action append_board_row, target
+// the row id, payload_sha256 of column F, room fleet, epoch 0.
+// GOV_INSTANCE_TAG, when set, adds context.sender_tag_matches_instance the
+// same way append.py does. The gateway does not read GOV_CALLER_AGENT.
+//
+// Fail-open. The mint and the shift share a 2 second wall-clock cap. A cache
+// hit gives the whole cap to the shift. A miss gives the mint at most 1
+// second and the shift whatever whole second is left. A timeout, a non-2xx,
+// a bad URL, or a mint failure is one verdict line and does not change the
+// row or the response. Error bodies are not read: a referee can echo the
+// bearer token. Nothing here is logged except the verdict word.
+
+const SHADOW_TIMEOUT_MS = 2000;
+const SHADOW_TOKEN_TTL_S = 50 * 60;
+const SHADOW_ACTOR_MAX = 128;
+const SHADOW_BODY_MAX = 16384;
+const SHADOW_ROOM = 'fleet';
+const SHADOW_EPOCH = '0';
+const SHADOW_AGENT = 'board-append';
+const SHADOW_IAM_PREFIX = 'https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/';
+const SHADOW_VERDICT_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const SHADOW_OFF_VALUES = { '0': true, 'off': true, 'false': true, 'no': true };
+
+function shadowHookOff_(value) {
+  if (value == null) return false;
+  return Object.prototype.hasOwnProperty.call(
+    SHADOW_OFF_VALUES, String(value).trim().toLowerCase());
+}
+
+function shadowNormalizeReferee_(raw) {
+  if (raw == null) return '';
+  return String(raw).trim().replace(/\/+$/, '').replace(/^https:/i, 'https:').replace(/^http:/i, 'http:');
+}
+
+function shadowAccount_(raw) {
+  if (raw == null) return '';
+  const account = String(raw).trim();
+  if (!account || /\s/.test(account)) return '';
+  return account;
+}
+
+function shadowRefereeIsHttps_(referee) {
+  const m = /^https:\/\/([^\/?#\s]+)([\/?#][^\s]*)?$/.exec(referee);
+  return !!(m && m[1] && m[1].indexOf('@') === -1);
+}
+
+function shadowLogVerdict_(verdict) {
+  const word = (typeof verdict === 'string' && SHADOW_VERDICT_RE.test(verdict)) ? verdict : 'unavailable';
+  console.log('shadow-check verdict=' + word);
+}
+
+function sha256Hex_(text) {
+  const bytes = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256, String(text), Utilities.Charset.UTF_8);
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    let v = bytes[i];
+    if (v < 0) v += 256;
+    out += (v < 16 ? '0' : '') + v.toString(16);
+  }
+  return out;
+}
+
+function shadowCell_(row, index) {
+  if (!row || row[index] == null) return '';
+  return String(row[index]);
+}
+
+function shadowContext_(sourceTag, instanceTag) {
+  const context = {};
+  if (typeof sourceTag === 'string' && sourceTag.trim() && sourceTag.length <= SHADOW_ACTOR_MAX) {
+    context.actor = sourceTag;
+  }
+  if (instanceTag == null) return context;
+  const tag = String(instanceTag);
+  if (tag.trim() === '') return context;
+  context.sender_tag_matches_instance = tag === sourceTag;
+  return context;
+}
+
+function shadowRequest_(row, instanceTag) {
+  const sourceTag = shadowCell_(row, 2);
+  return {
+    agent: SHADOW_AGENT,
+    action: 'append_board_row',
+    target: shadowCell_(row, 0),
+    payload_sha256: sha256Hex_(shadowCell_(row, 5)),
+    context: shadowContext_(sourceTag, instanceTag),
+  };
+}
+
+function shadowTokenOk_(token) {
+  if (typeof token !== 'string' || !token || token.length > SHADOW_BODY_MAX) return false;
+  if (/\s/.test(token)) return false;
+  const parts = token.split('.');
+  return parts.length === 3 && parts[0] && parts[1] && parts[2];
+}
+
+function shadowAccessOk_(access) {
+  return typeof access === 'string' && !!access.trim() && access.length <= SHADOW_BODY_MAX && !/\s/.test(access);
+}
+
+function shadowCacheKey_(account, audience) {
+  return 'shadow-id-token-' + sha256Hex_(account + '\n' + audience);
+}
+
+function shadowFetch_(url, options, timeoutSeconds) {
+  const seconds = timeoutSeconds >= 2 ? 2 : 1;
+  if (!(timeoutSeconds >= 1)) {
+    throw new Error('shadow-timeout');
+  }
+  const opts = options || {};
+  opts.muteHttpExceptions = true;
+  opts.followRedirects = false;
+  opts.timeoutSeconds = seconds;
+  return UrlFetchApp.fetch(url, opts);
+}
+
+function shadowCachedToken_(account, audience) {
+  try {
+    const hit = CacheService.getScriptCache().get(shadowCacheKey_(account, audience));
+    return shadowTokenOk_(hit) ? hit : '';
+  } catch (err) {
+    return '';
+  }
+}
+
+function shadowStoreToken_(account, audience, token) {
+  try {
+    CacheService.getScriptCache().put(shadowCacheKey_(account, audience), token, SHADOW_TOKEN_TTL_S);
+  } catch (err) { /* this append can still use the token */ }
+}
+
+function shadowMintToken_(account, audience) {
+  const access = ScriptApp.getOAuthToken();
+  if (!shadowAccessOk_(access)) return '';
+  const resp = shadowFetch_(SHADOW_IAM_PREFIX + encodeURIComponent(account) + ':generateIdToken', {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify({ audience: audience, includeEmail: true }),
+    headers: { Authorization: 'Bearer ' + access },
+  }, 1);
+  const code = Number(resp.getResponseCode());
+  if (!(code >= 200 && code < 300)) return '';
+  let parsed;
+  try { parsed = JSON.parse(resp.getContentText() || ''); } catch (err) { return ''; }
+  const token = parsed && parsed.token;
+  if (!shadowTokenOk_(token)) return '';
+  shadowStoreToken_(account, audience, token);
+  return token;
+}
+
+function shadowPost_(referee, row, token, instanceTag, timeoutSeconds) {
+  const resp = shadowFetch_(referee + '/v1/shift', {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify({
+      request: shadowRequest_(row, instanceTag),
+      room: SHADOW_ROOM,
+      epoch: SHADOW_EPOCH,
+    }),
+    headers: { Authorization: 'Bearer ' + token },
+  }, timeoutSeconds);
+  const code = Number(resp.getResponseCode());
+  if (!(code >= 200 && code < 300)) return 'unavailable';
+  let text = '';
+  try { text = resp.getContentText() || ''; } catch (err) { return 'unavailable'; }
+  if (text.length > SHADOW_BODY_MAX) return 'unavailable';
+  let parsed;
+  try { parsed = JSON.parse(text); } catch (err) { return 'unavailable'; }
+  let verdict = parsed && typeof parsed.verdict === 'string' ? parsed.verdict.trim().toLowerCase() : '';
+  if (!SHADOW_VERDICT_RE.test(verdict)) return 'unavailable';
+  return verdict;
+}
+
+function shadowCheckAppend_(row) {
+  try {
+    const props = PropertiesService.getScriptProperties();
+    if (shadowHookOff_(props.getProperty('GOV_HOOK'))) return;
+    const referee = shadowNormalizeReferee_(props.getProperty('GOV_REFEREE_URL'));
+    const account = shadowAccount_(props.getProperty('GOV_CALLER_SA'));
+    if (!referee || !account) return;
+    if (!shadowRefereeIsHttps_(referee)) {
+      shadowLogVerdict_('skipped');
+      return;
+    }
+    const instanceTag = props.getProperty('GOV_INSTANCE_TAG');
+    const started = Date.now();
+    const cached = shadowCachedToken_(account, referee);
+    if (cached) {
+      shadowLogVerdict_(shadowPost_(referee, row, cached, instanceTag, 2));
+      return;
+    }
+    const token = shadowMintToken_(account, referee);
+    if (!token) {
+      shadowLogVerdict_('unavailable');
+      return;
+    }
+    const left = SHADOW_TIMEOUT_MS - (Date.now() - started);
+    if (left < 1000) {
+      shadowLogVerdict_('unavailable');
+      return;
+    }
+    shadowLogVerdict_(shadowPost_(referee, row, token, instanceTag, 1));
+  } catch (err) {
+    shadowLogVerdict_('unavailable');
+  }
 }
 
 // ---- PY-01: NO ROW TWICE ---------------------------------------------
