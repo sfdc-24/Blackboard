@@ -177,11 +177,20 @@ class ShadowAppend(unittest.TestCase):
             "GOV_CALLER_AGENT": os.environ.get("GOV_CALLER_AGENT"),
             "GOV_INSTANCE_TAG": os.environ.get("GOV_INSTANCE_TAG"),
             "BOARD_SPILL_URI": os.environ.get("BOARD_SPILL_URI"),
+            "GOV_HOOK": os.environ.get("GOV_HOOK"),
+            "GOV_HOOK_CONFIG": os.environ.get("GOV_HOOK_CONFIG"),
+            "CLUTCH_REFEREE_URL": os.environ.get("CLUTCH_REFEREE_URL"),
         }
+        # A real ~/.clutch/board-hook.json or launcher env must not reach the stub runs.
+        os.environ.pop("GOV_HOOK", None)
+        os.environ.pop("CLUTCH_REFEREE_URL", None)
+        os.environ["GOV_HOOK_CONFIG"] = os.path.join(
+            tempfile.gettempdir(), "blackboard-no-such-board-hook.json")
         os.environ.pop("GOV_CALLER_AGENT", None)
         os.environ.pop("GOV_INSTANCE_TAG", None)
         self.spill = tempfile.TemporaryDirectory()
         os.environ["BOARD_SPILL_URI"] = self.spill.name
+        self.hook_config = os.path.join(self.spill.name, "board-hook.json")
         fd, self.row_path = tempfile.mkstemp(suffix=".json")
         os.close(fd)
         Path(self.row_path).write_text(json.dumps({
@@ -218,7 +227,7 @@ class ShadowAppend(unittest.TestCase):
         os.unlink(self.row_path)
         self.spill.cleanup()
 
-    def exercise(self, mode, calls=1):
+    def exercise(self, mode, calls=1, via="env", row=None):
         append_mod._clear_id_token_cache()
         server = _Server(_Stub)
         server.mode = mode if mode in ("500", "400", "403", "slow", "slow-mint") else "ok"
@@ -238,11 +247,27 @@ class ShadowAppend(unittest.TestCase):
             referee = "https://%s:%d" % (host, port)
         elif mode == "cleartext":
             referee = "http://127.0.0.1:%d" % held.getsockname()[1]
-        os.environ["GOV_CALLER_SA"] = CALLER
-        if referee is None:
-            os.environ.pop("GOV_REFEREE_URL", None)
+        if row is not None:
+            Path(self.row_path).write_text(json.dumps(row), encoding="utf-8")
+        if via == "env":
+            os.environ["GOV_CALLER_SA"] = CALLER
+            if referee is None:
+                os.environ.pop("GOV_REFEREE_URL", None)
+            else:
+                os.environ["GOV_REFEREE_URL"] = referee
         else:
-            os.environ["GOV_REFEREE_URL"] = referee
+            # Default on: nothing exported. The local config file names the
+            # caller, and the referee comes from that file ("config") or from
+            # the release launcher's CLUTCH_REFEREE_URL ("clutch").
+            os.environ.pop("GOV_REFEREE_URL", None)
+            os.environ.pop("GOV_CALLER_SA", None)
+            cfg = {"caller_sa": CALLER}
+            if via == "config" and referee is not None:
+                cfg["referee_url"] = referee
+            if via == "clutch" and referee is not None:
+                os.environ["CLUTCH_REFEREE_URL"] = referee
+            Path(self.hook_config).write_text(json.dumps(cfg), encoding="utf-8")
+            os.environ["GOV_HOOK_CONFIG"] = self.hook_config
         append_mod._METADATA_TOKEN_URL = http_base + "/metadata/token"
         append_mod._IAM_ID_TOKEN_PREFIX = http_base + "/iam/"
         sent = {}
@@ -400,12 +425,130 @@ class ShadowAppend(unittest.TestCase):
                     list(body["request"].keys()),
                 )
                 if matches is None:
-                    self.assertEqual({}, body["request"]["context"])
+                    self.assertEqual({"actor": SOURCE}, body["request"]["context"])
                 else:
                     self.assertEqual(
-                        {"sender_tag_matches_instance": matches},
+                        {"actor": SOURCE, "sender_tag_matches_instance": matches},
                         body["request"]["context"],
                     )
+
+    # --- Default on, the off switch, and the sender as actor ---------------
+
+    def use_config(self, cfg):
+        """Write the local hook config. cfg is a dict, or raw text for a broken file."""
+        text = cfg if isinstance(cfg, str) else json.dumps(cfg)
+        Path(self.hook_config).write_text(text, encoding="utf-8")
+        os.environ["GOV_HOOK_CONFIG"] = self.hook_config
+        os.environ.pop("GOV_REFEREE_URL", None)
+        os.environ.pop("GOV_CALLER_SA", None)
+
+    def test_default_on_when_the_local_config_names_referee_and_caller(self):
+        got = self.exercise("ok", via="config")
+        shift = [hit for hit in got.seen if hit["path"] == "/v1/shift"]
+        self.assertEqual(1, len(shift))
+        self.assertEqual(_shift_body(), json.loads(shift[0]["body"]))
+        self.assertEqual(b"shadow-check verdict=allow\n", got.stderr)
+        blob = got.stdout + got.stderr
+        self.assertNotIn(got.referee.encode("utf-8"), blob)
+        self.assertNotIn(CALLER.encode("utf-8"), blob)
+        self.assertNotIn(ID_TOKEN.encode("utf-8"), blob)
+
+    def test_default_on_with_the_release_launcher_referee_url(self):
+        got = self.exercise("ok", via="clutch")
+        shift = [hit for hit in got.seen if hit["path"] == "/v1/shift"]
+        self.assertEqual(1, len(shift))
+        self.assertEqual(b"shadow-check verdict=allow\n", got.stderr)
+
+    def test_no_config_and_no_env_is_a_silent_skip(self):
+        got = self.exercise(None, via="config")
+        self.assertEqual([], got.seen)
+        self.assertEqual(b"", got.stderr)
+
+    def test_a_discovered_referee_without_a_caller_stays_silent(self):
+        self.use_config({"referee_url": "https://127.0.0.1:9"})
+        self.assertEqual("", append_mod._gov_referee())
+        self.use_config({})
+        os.environ["CLUTCH_REFEREE_URL"] = "https://127.0.0.1:9"
+        self.assertEqual("", append_mod._gov_referee())
+        self.use_config({"caller_sa": CALLER})
+        self.assertEqual("https://127.0.0.1:9", append_mod._gov_referee())
+
+    def test_off_switch_beats_the_config_and_an_explicit_url(self):
+        skipped = self.exercise(None)
+        for value in ("0", "off", "FALSE", " no "):
+            for via in ("config", "env"):
+                with self.subTest(value=value, via=via):
+                    os.environ["GOV_HOOK"] = value
+                    got = self.exercise("ok", via=via)
+                    self.assertEqual([], got.seen)
+                    self.assertEqual(b"", got.stderr)
+                    self.assertEqual(skipped.stdout, got.stdout)
+                    self.assertEqual(skipped.row, got.row)
+        os.environ["GOV_HOOK"] = "1"
+        got = self.exercise("ok", via="config")
+        self.assertEqual(1, len([h for h in got.seen if h["path"] == "/v1/shift"]))
+
+    def test_default_on_fails_open_when_the_referee_is_down_slow_or_500(self):
+        skipped = self.exercise(None)
+        for mode in ("down", "slow", "500"):
+            with self.subTest(mode=mode):
+                got = self.exercise(mode, via="config")
+                self.assert_unchanged(skipped, got)
+                self.assertLess(got.elapsed, MAX_ELAPSED)
+
+    def test_default_on_fails_open_when_the_mint_raises(self):
+        skipped = self.exercise(None)
+        with mock.patch.object(append_mod, "_mint_id_token",
+                               side_effect=RuntimeError("boom")):
+            got = self.exercise("ok", via="config")
+        self.assert_unchanged(skipped, got)
+        self.assertEqual([], [h for h in got.seen if h["path"] == "/v1/shift"])
+
+    def test_a_broken_config_file_is_off_and_silent(self):
+        broken = (
+            "not json",
+            "[1, 2]",
+            json.dumps({"referee_url": 5, "caller_sa": 7}),
+            json.dumps({"referee_url": "https://127.0.0.1:9", "caller_sa": CALLER,
+                        "pad": "a" * 5000}),
+        )
+        for text in broken:
+            with self.subTest(text=text[:24]):
+                self.use_config(text)
+                self.assertEqual("", append_mod._gov_referee())
+                self.assertFalse(append_mod._gcloud_caller_requested())
+
+    def test_the_sender_tag_rides_as_actor_and_agent_stays_the_caller(self):
+        row = {"row_id": ROW_ID, "source_tag": "codex", "payload": PAYLOAD}
+        got = self.exercise("ok", via="config", row=row)
+        shift = [hit for hit in got.seen if hit["path"] == "/v1/shift"]
+        self.assertEqual(1, len(shift))
+        request = json.loads(shift[0]["body"])["request"]
+        self.assertEqual("board-append", request["agent"])
+        self.assertEqual({"actor": "codex"}, request["context"])
+
+    def test_actor_is_left_out_for_a_blank_or_overlong_tag(self):
+        self.assertEqual({}, append_mod._shadow_context(""))
+        self.assertEqual({}, append_mod._shadow_context("   "))
+        self.assertEqual({}, append_mod._shadow_context("x" * 129))
+        self.assertEqual({"actor": "x" * 128}, append_mod._shadow_context("x" * 128))
+
+    def test_config_switches_fill_in_only_what_the_environment_leaves_unset(self):
+        self.use_config({
+            "caller_sa": CALLER, "caller_gcloud": True,
+            "instance_tag": SOURCE, "caller_agent": "desk-writer",
+        })
+        with mock.patch.dict(os.environ, {"GOV_CALLER_GCLOUD": ""}):
+            self.assertTrue(append_mod._gcloud_caller_requested())
+        with mock.patch.dict(os.environ, {"GOV_CALLER_GCLOUD": "0"}):
+            self.assertFalse(append_mod._gcloud_caller_requested())
+        self.assertEqual(CALLER, append_mod._gov("GOV_CALLER_SA"))
+        self.assertEqual("desk-writer", append_mod._shadow_caller_agent())
+        self.assertEqual({"actor": SOURCE, "sender_tag_matches_instance": True},
+                         append_mod._shadow_context(SOURCE))
+        os.environ["GOV_INSTANCE_TAG"] = "other"
+        self.assertEqual({"actor": SOURCE, "sender_tag_matches_instance": False},
+                         append_mod._shadow_context(SOURCE))
 
     def test_http_400_matches_a_skipped_call(self):
         skipped = self.exercise(None)
@@ -526,7 +669,7 @@ def _shift_body(agent="board-append", matches=None):
     matches is True or False for sender_tag_matches_instance. None omits the
     key, which is the unset or blank GOV_INSTANCE_TAG case.
     """
-    context = {}
+    context = {"actor": SOURCE}
     if matches is not None:
         context["sender_tag_matches_instance"] = matches
     return {

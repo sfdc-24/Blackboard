@@ -68,6 +68,96 @@ _IAM_ID_TOKEN_PREFIX = (
 _id_token_cache = {}
 _id_token_lock = threading.Lock()
 
+# Default on. The hook reads its settings from the process environment first
+# and then from one local file, so every append on a machine that has the file
+# is checked without anyone exporting variables. The file lives beside the
+# referee's other local config (~/.clutch), never in this repo, and names no
+# secret: a referee URL, a caller service account, and two switches. Keys:
+#   referee_url    same as GOV_REFEREE_URL
+#   caller_sa      same as GOV_CALLER_SA
+#   caller_gcloud  true is GOV_CALLER_GCLOUD=1
+#   instance_tag   same as GOV_INSTANCE_TAG
+#   caller_agent   same as GOV_CALLER_AGENT
+# GOV_HOOK_CONFIG names another file. GOV_HOOK=0 (or off, false, no) turns the
+# check off whatever else is set. A referee URL found only by discovery (this
+# file, or CLUTCH_REFEREE_URL, which the release tool's launcher sets) is used
+# only when a caller account is also known, so a half-configured machine stays
+# silent instead of logging verdict=unavailable on every row. The file's
+# contents are never printed.
+_HOOK_CONFIG_DEFAULT = os.path.join("~", ".clutch", "board-hook.json")
+_HOOK_CONFIG_MAX = 4096
+_HOOK_CONFIG_KEYS = {
+    "GOV_REFEREE_URL": "referee_url",
+    "GOV_CALLER_SA": "caller_sa",
+    "GOV_CALLER_GCLOUD": "caller_gcloud",
+    "GOV_INSTANCE_TAG": "instance_tag",
+    "GOV_CALLER_AGENT": "caller_agent",
+}
+_HOOK_OFF_VALUES = frozenset({"0", "off", "false", "no"})
+# The row's own sender rides in context.actor, so a decision names the agent
+# that wrote the row. request.agent stays the caller the referee mapped from
+# the token: the referee refuses a request whose agent is anyone else.
+_ACTOR_MAX = 128
+
+
+def _hook_off():
+    """True when GOV_HOOK is 0, off, false, or no. Anything else leaves it on."""
+    return os.environ.get("GOV_HOOK", "").strip().lower() in _HOOK_OFF_VALUES
+
+
+def _hook_config():
+    """The local hook config as a dict. Missing, unreadable, too big, or not a
+    JSON object is an empty dict. Never raises and never prints."""
+    try:
+        path = os.environ.get("GOV_HOOK_CONFIG", "").strip() or _HOOK_CONFIG_DEFAULT
+        with open(os.path.expanduser(path), "rb") as fh:
+            raw = fh.read(_HOOK_CONFIG_MAX + 1)
+        if len(raw) > _HOOK_CONFIG_MAX:
+            return {}
+        cfg = json.loads(raw.decode("utf-8"))
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def _gov(name):
+    """A GOV_* setting: a non-blank environment value, else the config file's.
+
+    caller_gcloud true in the file reads as "1". A file value of the wrong type
+    is unset. GOV_REFEREE_URL is not read here; _gov_referee() owns it.
+    """
+    value = os.environ.get(name)
+    if value is not None and value.strip():
+        return value
+    key = _HOOK_CONFIG_KEYS.get(name)
+    if key is None:
+        return value
+    cfg = _hook_config().get(key)
+    if name == "GOV_CALLER_GCLOUD":
+        return "1" if cfg is True else value
+    return cfg if isinstance(cfg, str) and cfg.strip() else value
+
+
+def _gov_referee():
+    """The referee URL for this append, or "" when the check is off.
+
+    GOV_HOOK=0 is off. An explicit GOV_REFEREE_URL is used as given. Otherwise
+    the config file's referee_url, then CLUTCH_REFEREE_URL, and either only
+    when a caller account is known too.
+    """
+    if _hook_off():
+        return ""
+    explicit = os.environ.get("GOV_REFEREE_URL", "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    found = _hook_config().get("referee_url")
+    if not isinstance(found, str) or not found.strip():
+        found = os.environ.get("CLUTCH_REFEREE_URL", "")
+    found = found.strip().rstrip("/")
+    if not found or not (_gov("GOV_CALLER_SA") or "").strip():
+        return ""
+    return found
+
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Refuse redirects so a bearer token is never forwarded to another host."""
@@ -126,7 +216,7 @@ def _mint_id_token(audience, deadline):
 
     Failure text is fixed and carries neither token. Callers log a verdict only.
     """
-    account = os.environ.get("GOV_CALLER_SA", "").strip()
+    account = (_gov("GOV_CALLER_SA") or "").strip()
     if not account:
         raise RuntimeError("caller identity unavailable")
     status, raw = _open(
@@ -226,7 +316,7 @@ def _id_token_for_shadow(audience):
     try:
         if not _referee_is_https(audience):
             return None
-        account = os.environ.get("GOV_CALLER_SA", "").strip()
+        account = (_gov("GOV_CALLER_SA") or "").strip()
         if not account:
             return None
         cached = _cached_id_token(account, audience)
@@ -272,7 +362,7 @@ def _shadow_caller_agent():
     The referee accepts a proposal only when this matches the caller it mapped
     from the token. GOV_CALLER_AGENT overrides it; unset or blank stays the default.
     """
-    agent = os.environ.get("GOV_CALLER_AGENT", "").strip()
+    agent = (_gov("GOV_CALLER_AGENT") or "").strip()
     return agent or _DEFAULT_CALLER_AGENT
 
 
@@ -291,12 +381,21 @@ def _shadow_context(source_tag):
 
     sender_tag_matches_instance is present only when GOV_INSTANCE_TAG is set
     and not blank. It is true only when that value equals the row's source_tag
-    exactly. Unset or blank leaves the key out, so context is an empty object.
+    exactly. Unset or blank leaves the key out.
+
+    actor is the row's source_tag, the agent that wrote the row, so each
+    decision can be told apart by sender. It is a listed referee slot that no
+    rule reads on its own. A blank or overlong tag leaves it out.
     """
-    tag = os.environ.get("GOV_INSTANCE_TAG")
+    context = {}
+    if (isinstance(source_tag, str) and source_tag.strip()
+            and len(source_tag) <= _ACTOR_MAX):
+        context["actor"] = source_tag
+    tag = _gov("GOV_INSTANCE_TAG")
     if tag is None or tag.strip() == "":
-        return {}
-    return {"sender_tag_matches_instance": tag == source_tag}
+        return context
+    context["sender_tag_matches_instance"] = tag == source_tag
+    return context
 
 
 def _shadow_request(source_tag, row_id, payload_sha256):
@@ -395,7 +494,7 @@ def _shadow_check(source_tag, row_id, payload):
     verdict line on stderr.
     """
     try:
-        referee = os.environ.get("GOV_REFEREE_URL", "").strip().rstrip("/")
+        referee = _gov_referee()
         if not referee:
             return
         # Refuse first. _shadow_ask is what mints a token and opens a connection.
@@ -429,7 +528,7 @@ _GCLOUD_SHADOW_LOCK_NAME = "blackboard-append-gcloud-shadow.lock"
 
 def _gcloud_caller_requested():
     """True only for GOV_CALLER_GCLOUD=1. Unset, empty, and every other value are off."""
-    return os.environ.get("GOV_CALLER_GCLOUD", "").strip() == "1"
+    return (_gov("GOV_CALLER_GCLOUD") or "").strip() == "1"
 
 
 def _metadata_server_available(deadline):
@@ -508,7 +607,7 @@ def _mint_id_token_gcloud(audience):
         raise RuntimeError("caller identity unavailable")
     if not _referee_is_https(audience):
         raise RuntimeError("referee url refused")
-    account = os.environ.get("GOV_CALLER_SA", "").strip()
+    account = (_gov("GOV_CALLER_SA") or "").strip()
     if not account:
         raise RuntimeError("caller identity unavailable")
     run_kwargs = {
@@ -575,7 +674,7 @@ def _prepare_gcloud_shadow(source_tag, row_id, payload):
     child's JSON. The child does not hash the payload itself.
     """
     try:
-        referee = os.environ.get("GOV_REFEREE_URL", "").strip().rstrip("/")
+        referee = _gov_referee()
         if not referee:
             return None
         if not _referee_is_https(referee):

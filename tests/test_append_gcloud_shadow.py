@@ -114,8 +114,14 @@ class _GcloudAppend(unittest.TestCase):
                 "GOV_CALLER_GCLOUD", "GOV_CALLER_SA", "GOV_CALLER_AGENT",
                 "GOV_INSTANCE_TAG", "GOV_REFEREE_URL",
                 "BOARD_SPILL_URI", "FAKE_GCLOUD_DIR", "PATH",
+                "GOV_HOOK", "GOV_HOOK_CONFIG", "CLUTCH_REFEREE_URL",
             )
         }
+        # A real ~/.clutch/board-hook.json or launcher env must not reach the stub runs.
+        os.environ.pop("GOV_HOOK", None)
+        os.environ.pop("CLUTCH_REFEREE_URL", None)
+        os.environ["GOV_HOOK_CONFIG"] = os.path.join(
+            tempfile.gettempdir(), "blackboard-no-such-board-hook.json")
         self._meta = append_mod._METADATA_TOKEN_URL
         self._argv = sys.argv
         self._check = append_mod.signature.check
@@ -771,10 +777,10 @@ class _GcloudAppend(unittest.TestCase):
                     list(posted["request"].keys()),
                 )
                 if matches is None:
-                    self.assertEqual({}, posted["request"]["context"])
+                    self.assertEqual({"actor": SOURCE}, posted["request"]["context"])
                 else:
                     self.assertEqual(
-                        {"sender_tag_matches_instance": matches},
+                        {"actor": SOURCE, "sender_tag_matches_instance": matches},
                         posted["request"]["context"],
                     )
                 self.assert_token_absent(out, err, written)
@@ -842,7 +848,7 @@ class _GcloudAppend(unittest.TestCase):
 
 def _child_body(digest, matches):
     """The body the child posts. The request object is exactly five keys."""
-    context = {}
+    context = {"actor": SOURCE}
     if matches is not None:
         context["sender_tag_matches_instance"] = matches
     return {
