@@ -151,6 +151,12 @@ class _Stub(BaseHTTPRequestHandler):
             if self.server.mode in ("400", "403"):
                 self._reply(int(self.server.mode), json.dumps({"error": "refused"}))
                 return
+            if self.server.mode == "deny":
+                # A referee that answers cleanly and REFUSES the row. Not an
+                # error: a 200 with a refusing verdict. The check is shadow, so
+                # this must change the verdict line and nothing else.
+                self._reply(200, json.dumps({"verdict": "deny"}))
+                return
             self._reply(200, json.dumps({"verdict": "allow"}))
             return
         self._reply(404, "{}")
@@ -230,7 +236,7 @@ class ShadowAppend(unittest.TestCase):
     def exercise(self, mode, calls=1, via="env", row=None):
         append_mod._clear_id_token_cache()
         server = _Server(_Stub)
-        server.mode = mode if mode in ("500", "400", "403", "slow", "slow-mint") else "ok"
+        server.mode = mode if mode in ("500", "400", "403", "slow", "slow-mint", "deny") else "ok"
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.assertTrue(server.ready.wait(2), "stub did not start")
@@ -243,7 +249,7 @@ class ShadowAppend(unittest.TestCase):
         referee = None
         if mode == "down":
             referee = "https://127.0.0.1:%d" % held.getsockname()[1]
-        elif mode in ("slow", "500", "400", "403", "ok", "slow-mint"):
+        elif mode in ("slow", "500", "400", "403", "ok", "slow-mint", "deny"):
             referee = "https://%s:%d" % (host, port)
         elif mode == "cleartext":
             referee = "http://127.0.0.1:%d" % held.getsockname()[1]
