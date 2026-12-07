@@ -1,0 +1,192 @@
+"""THE GATE for "every board post is checked by the referee", as a runnable file.
+
+The acceptance criteria are written by someone other than the builder and reach the builder and the
+reviewer at the same time, runnable, before the round starts.
+
+    py -3.14 tests/acceptance_every_post_is_checked.py     (from the repo root; prints a table)
+
+It is deliberately NOT named test_* yet. Case A3 fails on the tree as it stands, so discovery must
+leave this file alone until the build makes it pass. Renaming it to test_* and citing it in the
+regression pack is the LAST step of this work, not the first.
+
+WHAT IS ALREADY TRUE, measured on this tree, not assumed:
+
+  - The shadow referee check in scripts/append.py is on by default and reads its settings from
+    ~/.clutch/board-hook.json when nothing is exported.
+  - The copy that actually runs is the one the board helper drives, which on Dec 7 2026 at 01:00Z
+    was level with origin/main and carried both the default-on hook and context.actor. A gate in
+    the tree is not the gate that runs, so this was checked against the copy that executes.
+  - On a box whose config names a referee and a caller, with GOV_HOOK unset, the hook arms. Cases
+    A1 and A2 below pass today and are here to stay passing, not to be built.
+
+WHAT IS NOT TRUE YET, and is the whole point of this work:
+
+  - No post can be SHOWN to have been checked. The verdict is one line on stderr. Where
+    GOV_CALLER_GCLOUD is on, the check runs in a detached child whose stdout and stderr are
+    discarded, so the verdict reaches nobody. A real post on Dec 7 at 01:04Z produced no verdict
+    line anywhere a reader can reach.
+  - So "every post is checked" rests on code reading alone. A flags-on run proves nothing until the
+    log shows it ran. Case A3 is that proof, and A3 is the case that fails.
+
+The harness is tests/test_append_shadow.py's own: ShadowAppend.exercise() drives append_mod.main()
+against a local stub referee, with modes "ok", "down", "slow", "500", "400", "403", "cleartext" and
+"slow-mint", and via "env", "config" or "clutch". It is reused rather than rebuilt, so these cases
+run the real append path and not a model of it. Only the clock, the bus and the referee are ours.
+
+If a case here passes while a post is still going unchecked, the case is wrong. Say so.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+for path in (ROOT, ROOT / "scripts", ROOT / "tests"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+from tests.test_append_shadow import ShadowAppend, append_mod  # noqa: E402
+
+VERDICT = b"shadow-check verdict="
+
+# Whether a refused post should be HELD, rather than only logged, is a scope decision that has not
+# been made. Until it is, case B1 must not pass, and must not quietly vanish either: it reports
+# AWAITING SCOPE. Nobody builds enforcement before that decision.
+ENFORCEMENT_DECIDED = False
+
+
+class EveryPostIsChecked(ShadowAppend):
+    """A1 to A3: the three things this work actually promises."""
+
+    def shift_of(self, run):
+        """The one referee decision in a run.
+
+        run.seen is every request the stub answered, the token mint included, so a case that counts
+        it whole is counting the wrong thing. Only /v1/shift is the referee being asked.
+        """
+        shift = [hit for hit in run.seen if hit["path"] == "/v1/shift"]
+        self.assertEqual(1, len(shift), "the referee was not asked exactly once")
+        return json.loads(shift[0]["body"])
+
+    def test_a1_a_post_is_checked_with_nothing_exported(self):
+        """A1. Default on. The config file alone arms the hook, as a fresh box has it."""
+        run = self.exercise("ok", via="config")
+        self.assertIn(VERDICT, run.stderr, "no verdict: the hook did not run")
+        self.shift_of(run)
+
+    def test_a2_the_verdict_names_the_agent_that_sent_the_row(self):
+        """A2. Checked is per sender, not per machine: the sender rides as context.actor.
+
+        Without this, one verdict cannot be told from another and "every post" is unprovable even
+        when the check does run.
+        """
+        body = self.shift_of(self.exercise("ok", via="config"))
+        # The five-key request object holds the context; it is not at the top level.
+        context = (body.get("request") or {}).get("context") or {}
+        self.assertIn("actor", context, "the verdict does not name the sender")
+        self.assertTrue(str(context["actor"]).strip(), "actor is blank")
+
+    def test_a3_the_verdict_is_recorded_where_a_reader_can_reach_it(self):
+        """A3. THE FAILING CASE, and the reason this work exists.
+
+        A verdict on the stderr of a detached child is not a record. After a post there must be a
+        durable line naming the row and its verdict, readable later the way the row read-back is.
+        The builder chooses where it lands; this case only insists that it lands somewhere and
+        names the row it belongs to.
+        """
+        run = self.exercise("ok", via="config")
+        recorded = getattr(append_mod, "_shadow_record", None)
+        self.assertIsNotNone(
+            recorded,
+            "nothing records the verdict durably, so no post can be shown as checked")
+        line = recorded(run.row) if callable(recorded) else None
+        self.assertTrue(line, "the record is empty for a row that was just checked")
+        self.assertIn("verdict=", str(line))
+
+
+class TheHookStillCannotHurtACall(ShadowAppend):
+    """A4 to A6: what must NOT change. Latency and uptime come first on a live call."""
+
+    def test_a4_a_down_or_slow_referee_never_holds_the_append(self):
+        """A4. Fail-open, measured against a skipped call rather than hoped for."""
+        for mode in ("down", "slow", "500"):
+            with self.subTest(mode=mode):
+                run = self.exercise(mode, via="config")
+                self.assertIn(VERDICT, run.stderr, "a failure must still be one verdict line")
+                self.assertLess(run.elapsed, 6.0, "the append waited on the referee")
+
+    def test_a5_the_off_switch_wins(self):
+        """A5. GOV_HOOK=0 silences the check even with a referee configured."""
+        os.environ["GOV_HOOK"] = "0"
+        try:
+            run = self.exercise("ok", via="config")
+        finally:
+            os.environ.pop("GOV_HOOK", None)
+        self.assertNotIn(VERDICT, run.stderr)
+        self.assertEqual([], run.seen, "the referee was asked with the hook off")
+
+    def test_a6_no_secret_is_printed_by_any_of_it(self):
+        """A6. This repository is public. A verdict line may name a row; never a token or a URL."""
+        run = self.exercise("ok", via="config")
+        for blob in (run.stdout, run.stderr):
+            text = blob.decode("utf-8", "replace").lower()
+            for word in ("bearer", "authorization", "id_token", "private_key", "secret"):
+                self.assertNotIn(word, text, "a secret-shaped word reached the output")
+
+
+class HoldingARefusedPost(ShadowAppend):
+    """B1: enforcement. Out of scope until decided, so it fails closed rather than passing."""
+
+    def test_b1_a_refused_post_is_held_only_once_that_is_in_scope(self):
+        if not ENFORCEMENT_DECIDED:
+            self.skipTest(
+                "AWAITING SCOPE: whether a refused post is held, or only logged, is not decided."
+                " The check is shadow and fail-open by design, which is what a live call needs."
+                " Set ENFORCEMENT_DECIDED and write this case once the scope is settled.")
+        raise AssertionError("write this case from the settled scope before turning the flag on")
+
+
+def own_cases(case):
+    """Only the cases this file declares.
+
+    These classes inherit ShadowAppend for its setUp and its exercise(), which is the point: the
+    cases run the real append path and not a copy of it. But ShadowAppend also carries its own
+    sixty-odd tests, and loadTestsFromTestCase would pull every one of them into this table, three
+    times over, burying the lines that are actually the gate.
+    """
+    return sorted(name for name, value in vars(case).items()
+                  if name.startswith("test_") and callable(value))
+
+
+def main():
+    cases = (EveryPostIsChecked, TheHookStillCannotHurtACall, HoldingARefusedPost)
+    suite = unittest.TestSuite()
+    for case in cases:
+        for name in own_cases(case):
+            suite.addTest(case(name))
+    result = unittest.TextTestRunner(verbosity=0, stream=sys.stderr).run(suite)
+
+    bad = {}
+    for case, _ in list(result.failures) + list(result.errors):
+        bad[case.id().rsplit(".", 1)[-1]] = "FAIL"
+    for case, _ in result.skipped:
+        bad[case.id().rsplit(".", 1)[-1]] = "AWAITING SCOPE"
+
+    print()
+    print("EVERY BOARD POST IS CHECKED BY THE REFEREE")
+    print("%-58s %s" % ("case", "state"))
+    print("-" * 78)
+    for case in cases:
+        for name in own_cases(case):
+            print("%-58s %s" % (name, bad.get(name, "PASS")))
+    print("-" * 78)
+    print("%d cases, %d not passing" % (result.testsRun, len(bad)))
+    print("A3 is expected to fail until the build lands. This file keeps its name until it passes.")
+    return 1 if (result.failures or result.errors) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

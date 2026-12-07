@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,14 @@ _SHADOW_BODY_MAX = 16384
 _ID_TOKEN_LIFETIME_S = 3600.0
 _ID_TOKEN_REFRESH_EARLY_S = 300.0
 _VERDICT_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
+# A referee word that means the check would not allow the post. The post is
+# still appended. The caller's line says refused.
+_REFUSAL_WORDS = frozenset({
+    "deny", "denied", "refuse", "refused", "reject", "rejected",
+})
+# One durable line per checked row, outside the repo. A later read of the
+# posted row returns the line. It names the row id and the verdict only.
+_SHADOW_VERDICT_LOG = os.path.join(tempfile.gettempdir(), "blackboard-shadow-verdicts.log")
 # The referee accepts a payload hash only in this shape. Anything else is refused
 # before a mint and before a post.
 _PAYLOAD_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -437,15 +446,17 @@ def _shadow_post(referee, source_tag, row_id, deadline, token, payload_sha256):
         ),
         _budget(deadline),
     )
+    if status in (400, 403):
+        return "refused"
     if status != 200:
-        return "unavailable"
+        return "unreachable"
     parsed = json.loads(raw.decode("utf-8"))
     verdict = parsed.get("verdict") if isinstance(parsed, dict) else None
     if isinstance(verdict, str):
         verdict = verdict.strip().lower()
     if isinstance(verdict, str) and _VERDICT_RE.fullmatch(verdict):
         return verdict
-    return "unavailable"
+    return "unreachable"
 
 
 def _shadow_ask(referee, source_tag, row_id, payload_sha256):
@@ -481,6 +492,108 @@ def _shadow_ask(referee, source_tag, row_id, payload_sha256):
     return verdict
 
 
+def _drop_verdict(row_id):
+    """Remove stored lines for this row so the next store is the one just made."""
+    if not isinstance(row_id, str) or not row_id:
+        return
+    prefix = "row_id=%s verdict=" % row_id
+    path = _SHADOW_VERDICT_LOG
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+    kept = [line for line in lines if not line.startswith(prefix)]
+    if len(kept) == len(lines):
+        return
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, "".join(kept).encode("utf-8"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _store_verdict(row_id, verdict):
+    """Append one line naming this row and this verdict. Nothing else is written."""
+    if not isinstance(row_id, str) or not row_id:
+        return
+    line = "row_id=%s verdict=%s\n" % (row_id, verdict)
+    try:
+        fd = os.open(_SHADOW_VERDICT_LOG, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _posted_row_id(row):
+    """Row id of a posted sheet row, given as a list or as its JSON text."""
+    if isinstance(row, bytes):
+        row = row.decode("utf-8")
+    if isinstance(row, str):
+        row = json.loads(row)
+    if isinstance(row, (list, tuple)) and row and isinstance(row[0], str) and row[0]:
+        return row[0]
+    return None
+
+
+def _shadow_record(row):
+    """The durable verdict line for this posted row, or None.
+
+    The line is written when the check finishes and stays on disk after this
+    process exits. It names the row id and the verdict.
+    """
+    try:
+        row_id = _posted_row_id(row)
+        if not row_id:
+            return None
+        prefix = "row_id=%s verdict=" % row_id
+        found = None
+        with open(_SHADOW_VERDICT_LOG, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith(prefix):
+                    found = line.strip()
+        return found
+    except Exception:
+        return None
+
+
+def _verdict_for_caller(verdict):
+    """The word the caller may see.
+
+    A refusal is refused. Anything that is not a usable verdict word, including
+    a missing checker, is unreachable. The raw value is not returned, so a
+    token cannot be printed. This word does not refuse, delay, queue, or
+    retry the append.
+    """
+    if isinstance(verdict, str) and verdict in _REFUSAL_WORDS:
+        return "refused"
+    if (isinstance(verdict, str) and _VERDICT_RE.fullmatch(verdict)
+            and verdict != "unavailable"):
+        return verdict
+    return "unreachable"
+
+
+def _report_verdict(row_id, verdict):
+    """Print one verdict line and store it for a later read of this row.
+
+    The append has its own path. This line does not hold it, skip it, queue
+    it, or send it again.
+    """
+    verdict = _verdict_for_caller(verdict)
+    print("shadow-check verdict=%s" % verdict, file=sys.stderr)
+    if isinstance(row_id, str) and row_id:
+        _drop_verdict(row_id)
+        _store_verdict(row_id, verdict)
+
+
 def _shadow_check(source_tag, row_id, payload):
     """Ask the referee in shadow mode. Never raises and never changes the append.
 
@@ -491,36 +604,44 @@ def _shadow_check(source_tag, row_id, payload):
     refreshed five minutes early. It is never printed or written to disk.
     The 2s cap covers only the HTTP call. A mint that overruns that bound is
     dropped. Every other outcome, including a failed token mint, is one
-    verdict line on stderr.
+    verdict line on stderr, and the same line is stored for the row.
     """
     try:
         referee = _gov_referee()
         if not referee:
             return
+        # This post has no verdict yet. An older line for the same row id
+        # must not read as the result of this check.
+        _drop_verdict(str(row_id))
         # Refuse first. _shadow_ask is what mints a token and opens a connection.
         if not _referee_is_https(referee):
-            print("shadow-check verdict=skipped", file=sys.stderr)
+            _report_verdict(str(row_id), "skipped")
             return
         verdict = _shadow_ask(
             referee, str(source_tag), str(row_id), _row_payload_sha256(payload))
-        if not _VERDICT_RE.fullmatch(verdict):
-            verdict = "unavailable"
-        print("shadow-check verdict=%s" % verdict, file=sys.stderr)
+        _report_verdict(str(row_id), verdict)
     except Exception:
         return
 
 
-# Opt-in laptop mint. Off unless GOV_CALLER_GCLOUD is exactly "1", and when it
+# Opt-in gcloud mint. Off unless GOV_CALLER_GCLOUD is exactly "1", and when it
 # is off the in-process metadata path above is the whole check. When it is on,
 # the https guard still runs in this process before any mint. The mint itself
-# and the 2s shift call run in a child after the read-back confirms the row,
-# and this process does not wait for that child, so a slow gcloud cannot hold
-# the append. One lock in the temp dir keeps a second append from starting another
+# and the 2s shift call run in a child after the read-back confirms the row.
+# The child writes one verdict line on its stdout. This process reads that
+# line only until the shadow bound, then prints it. A line that is not back
+# is unreachable. The process does not wait for the child to exit, so a slow
+# mint does not hold the append. The row is already confirmed. One lock in
+# the temp dir keeps a second append from starting another
 # mint while one is in flight. The child request travels on stdin, never on
 # argv. The token is gcloud's stdout: it is not printed, logged, written to
 # disk, or placed in another process's argv.
 _SHADOW_CHILD_ARG = "--shadow-child"
 _GCLOUD_MINT_TIMEOUT_S = 15
+# How long the parent waits for the child's one verdict line. Same bound as
+# the in-process check. Past it the line is unreachable and the parent
+# returns. The child is not joined.
+_SHADOW_CHILD_WAIT_S = _SHADOW_TIMEOUT_S
 # A lock younger than this is a live child. At this age it is stale and replaced.
 _GCLOUD_SHADOW_LOCK_S = 30.0
 _GCLOUD_SHADOW_LOCK_NAME = "blackboard-append-gcloud-shadow.lock"
@@ -678,7 +799,7 @@ def _prepare_gcloud_shadow(source_tag, row_id, payload):
         if not referee:
             return None
         if not _referee_is_https(referee):
-            print("shadow-check verdict=skipped", file=sys.stderr)
+            _report_verdict(str(row_id), "skipped")
             return None
         return {
             "referee": referee,
@@ -772,8 +893,87 @@ def _release_shadow_lock(nonce):
         pass
 
 
+def _verdict_from_line(raw):
+    """The word after a child verdict line, or the raw text when it is not one.
+
+    The reporter accepts only a verdict word, so a token or any other line
+    the child wrote is not printed.
+    """
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text = raw.decode("ascii").strip()
+        except Exception:
+            return "unavailable"
+    elif isinstance(raw, str):
+        text = raw.strip()
+    else:
+        return "unavailable"
+    prefix = "shadow-check verdict="
+    if text.startswith(prefix):
+        return text[len(prefix):]
+    return text
+
+
+def _write_child_verdict(verdict):
+    """One stdout line for the parent. A non-word becomes unreachable."""
+    verdict = _verdict_for_caller(verdict)
+    sys.stdout.buffer.write(("shadow-check verdict=%s\n" % verdict).encode("ascii"))
+    sys.stdout.buffer.flush()
+
+
+def _kill_shadow_child(proc):
+    """Stop a child that did not write its verdict line. Already gone is fine."""
+    if proc is None:
+        return
+    try:
+        if os.name != "nt":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _read_child_verdict(proc):
+    """One verdict word from the child, or unreachable if it is not here in time.
+
+    The process does not wait for the child to exit and does not stop it.
+    A slow mint cannot hold the append. The row is already confirmed.
+    """
+    stdout = getattr(proc, "stdout", None)
+    if stdout is None or not hasattr(stdout, "readline"):
+        return "unreachable"
+    holder = []
+
+    def read():
+        try:
+            holder.append(stdout.readline(256))
+        except Exception:
+            holder.append(b"")
+
+    worker = threading.Thread(target=read, name="shadow-verdict", daemon=True)
+    worker.start()
+    worker.join(_SHADOW_CHILD_WAIT_S)
+    if worker.is_alive() or not holder or not holder[0]:
+        # Closing a real pipe here waits on the read still in progress, which
+        # would hold the append until the child finished. A stand-in with no
+        # fd can be closed; that only wakes the stand-in.
+        try:
+            stdout.fileno()
+        except Exception:
+            try:
+                stdout.close()
+            except Exception:
+                pass
+        return "unreachable"
+    return _verdict_from_line(holder[0])
+
+
 def _spawn_shadow_child(request):
-    """Start the shadow child and return without waiting for it.
+    """Start the shadow child, read its verdict line, and print that line.
 
     A single-flight lock is taken first. A lock younger than 30s means a
     child is already minting, so this spawn is skipped. A lock that is not
@@ -783,10 +983,13 @@ def _spawn_shadow_child(request):
     CREATE_NEW_PROCESS_GROUP and not DETACHED_PROCESS: Windows ignores
     CREATE_NO_WINDOW when DETACHED_PROCESS is set, and a detached child has
     no console, so its gcloud subprocess opens a visible one. On POSIX the
-    child is a new session. Its stdout and stderr are discarded so nothing it
-    prints can join the append's output. The child releases the lock when it
-    finishes. If the child never starts, this process releases the lock.
+    child is a new session. Stdout is a pipe carrying one verdict line.
+    Stderr is discarded so a mint error cannot join the append's output.
+    The parent waits, bounded, for that line and prints it. The child
+    releases the lock when it finishes. If the child never starts, this
+    process releases the lock.
     """
+    row_id = request.get("row_id") if isinstance(request, dict) else None
     nonce = _acquire_shadow_lock()
     if nonce is None:
         return
@@ -796,12 +999,12 @@ def _spawn_shadow_child(request):
         payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
     except Exception:
         _release_shadow_lock(nonce)
-        print("shadow-check verdict=unavailable", file=sys.stderr)
+        _report_verdict(row_id, "unavailable")
         return
     argv = [sys.executable, os.path.abspath(__file__), _SHADOW_CHILD_ARG]
     kwargs = {
         "stdin": subprocess.PIPE,
-        "stdout": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
         "stderr": subprocess.DEVNULL,
         "shell": False,
         "close_fds": True,
@@ -816,7 +1019,7 @@ def _spawn_shadow_child(request):
         proc = subprocess.Popen(argv, **kwargs)
     except Exception:
         _release_shadow_lock(nonce)
-        print("shadow-check verdict=unavailable", file=sys.stderr)
+        _report_verdict(row_id, "unavailable")
         return
     try:
         proc.stdin.write(payload)
@@ -827,26 +1030,27 @@ def _spawn_shadow_child(request):
             proc.stdin.close()
         except Exception:
             pass
-        try:
-            proc.kill()
-        except Exception:
-            pass
+        _kill_shadow_child(proc)
         _release_shadow_lock(nonce)
-        print("shadow-check verdict=unavailable", file=sys.stderr)
+        _report_verdict(row_id, "unavailable")
+        return
+    verdict = _read_child_verdict(proc)
+    _report_verdict(row_id, verdict)
 
 
 def _shadow_child_main():
-    """Read one shadow request from stdin, mint, call, exit.
+    """Read one shadow request from stdin, mint, call, write one verdict, exit.
 
     The https guard runs before either mint. A payload_sha256 that is not
     exactly 64 lowercase hex characters is refused before a mint and before
     a post: nothing is spawned, nothing is posted, and the refusal is one
-    line on stderr. Otherwise nothing is printed. The token must not reach
-    stdout, stderr, or a file, and the parent has already moved on. The
+    line on stderr. The referee's verdict is one line on stdout for the
+    parent. The token must not reach stdout, stderr, or a file. The
     single-flight lock is released on the way out, and only when this child
     still owns it.
     """
     nonce = None
+    verdict = "unavailable"
     try:
         raw = sys.stdin.buffer.read(_SHADOW_BODY_MAX + 1)
         if not raw or len(raw) > _SHADOW_BODY_MAX:
@@ -870,15 +1074,21 @@ def _shadow_child_main():
             return
         referee = referee.strip().rstrip("/")
         if not _referee_is_https(referee):
+            verdict = "skipped"
             return
         token = _mint_shadow_token(referee)
         if not token:
             return
         deadline = time.monotonic() + _SHADOW_TIMEOUT_S
-        _shadow_post(referee, source_tag, row_id, deadline, token, payload_sha256)
+        verdict = _shadow_post(
+            referee, source_tag, row_id, deadline, token, payload_sha256)
     except Exception:
-        return
+        verdict = "unavailable"
     finally:
+        try:
+            _write_child_verdict(verdict)
+        except Exception:
+            pass
         _release_shadow_lock(nonce)
 
 
@@ -1009,9 +1219,9 @@ def main(require_sender_identity=False):
     # GOV_CALLER_GCLOUD=1 does not mint on this side of the write. The https
     # guard still runs now, before any child and before any mint. The mint and
     # the shift call happen only after the read-back below confirms the row,
-    # in a child this process does not wait for, so the append does not wait
-    # on gcloud. A live single-flight lock skips that spawn. Flag off is the
-    # in-process check and nothing else: no child.
+    # in a child. This process reads the child's verdict line and prints it.
+    # A live single-flight lock skips that spawn. Flag off is the in-process
+    # check and nothing else: no child.
     gcloud_shadow = None
     if _gcloud_caller_requested():
         gcloud_shadow = _prepare_gcloud_shadow(row[2], row[0], row[5])
@@ -1095,8 +1305,9 @@ def main(require_sender_identity=False):
             print("  ts=%s from=%s cat=%s tag=%s" % (r[1], r[2], r[6], r[7]))
             print("  payload starts: %s" % str(r[5])[:80])
             # One exact Row_ID match is the confirmation that the row landed.
-            # This is the only place the gcloud child starts. The process does
-            # not wait for it. A rejected body never reaches this as accepted.
+            # This is the only place the gcloud child starts. The process reads
+            # the child's verdict line before returning. A rejected body never
+            # reaches this as accepted.
             if append_accepted and gcloud_shadow is not None:
                 _spawn_shadow_child(gcloud_shadow)
             return

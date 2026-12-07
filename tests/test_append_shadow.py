@@ -4,7 +4,9 @@ After a row is valid and before it is written, the writer may ask a referee.
 A referee that is down, slower than the 2s budget, or returns HTTP 500,
 400, or 403 must leave the append's own output and the written row
 byte-for-byte identical to a run that skips the call, and must not print
-the bearer token. 400 and 403 are logged as verdict=unavailable.
+the bearer token. 400 and 403 are logged as verdict=refused. A down,
+slow, or HTTP 500 referee is logged as verdict=unreachable. The append
+still lands. The verdict does not hold, skip, queue, or retry it.
 
 A referee URL whose scheme is not https is refused before a token is minted
 and before any call is made. The append still succeeds.
@@ -323,7 +325,7 @@ class ShadowAppend(unittest.TestCase):
             referee,
         )
 
-    def assert_unchanged(self, skipped, got):
+    def assert_unchanged(self, skipped, got, verdict=b"unreachable"):
         self.assertEqual(skipped.stdout, got.stdout)
         self.assertEqual(skipped.body, got.body)
         self.assertEqual(skipped.row, got.row)
@@ -340,7 +342,7 @@ class ShadowAppend(unittest.TestCase):
         self.assertNotIn(CALLER.encode("utf-8"), blob)
         if got.referee:
             self.assertNotIn(got.referee.encode("utf-8"), blob)
-        self.assertEqual(b"shadow-check verdict=unavailable\n", got.stderr)
+        self.assertEqual(b"shadow-check verdict=" + verdict + b"\n", got.stderr)
         self.assert_token_not_on_disk()
 
     def assert_token_not_on_disk(self):
@@ -553,7 +555,7 @@ class ShadowAppend(unittest.TestCase):
     def test_http_400_matches_a_skipped_call(self):
         skipped = self.exercise(None)
         got = self.exercise("400")
-        self.assert_unchanged(skipped, got)
+        self.assert_unchanged(skipped, got, verdict=b"refused")
         self.assertLess(got.elapsed, MAX_ELAPSED)
         shift = [hit for hit in got.seen if hit["path"] == "/v1/shift"]
         self.assertEqual(1, len(shift))
@@ -562,7 +564,7 @@ class ShadowAppend(unittest.TestCase):
     def test_http_403_matches_a_skipped_call(self):
         skipped = self.exercise(None)
         got = self.exercise("403")
-        self.assert_unchanged(skipped, got)
+        self.assert_unchanged(skipped, got, verdict=b"refused")
         self.assertLess(got.elapsed, MAX_ELAPSED)
         shift = [hit for hit in got.seen if hit["path"] == "/v1/shift"]
         self.assertEqual(1, len(shift))
