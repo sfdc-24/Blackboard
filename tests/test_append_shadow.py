@@ -165,7 +165,10 @@ class _Stub(BaseHTTPRequestHandler):
 
 
 class _Run:
-    def __init__(self, stdout, stderr, body, row, elapsed, seen, referee):
+    def __init__(self, stdout, stderr, body, row, elapsed, seen, referee,
+                 seen_at_append=0):
+        # Referee requests already answered when the append was sent.
+        self.seen_at_append = seen_at_append
         self.stdout = stdout
         self.stderr = stderr
         self.body = body
@@ -282,6 +285,10 @@ class ShadowAppend(unittest.TestCase):
         sent = {}
 
         def fetch(url, data=None, tries=None):
+            # How many referee requests had been answered by the moment the
+            # row went out. Zero is the contract: the check runs after the
+            # post, so nothing the referee does can delay a post.
+            sent["seen_at_append"] = len(server.seen)
             sent["body"] = json.dumps(data).encode("utf-8")
             sent["row"] = json.dumps(data["sheetRow"]).encode("utf-8")
             sent["sheet"] = list(data["sheetRow"])
@@ -330,6 +337,7 @@ class ShadowAppend(unittest.TestCase):
             elapsed,
             list(server.seen),
             referee,
+            sent.get("seen_at_append", 0),
         )
 
     def assert_unchanged(self, skipped, got, verdict=b"unreachable"):

@@ -52,9 +52,26 @@ _VERDICT_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
 _REFUSAL_WORDS = frozenset({
     "deny", "denied", "refuse", "refused", "reject", "rejected",
 })
-# One durable line per checked row, outside the repo. A later read of the
-# posted row returns the line. It names the row id and the verdict only.
-_SHADOW_VERDICT_LOG = os.path.join(tempfile.gettempdir(), "blackboard-shadow-verdicts.log")
+# One durable file per checked row, outside the repo, named after the row. A
+# later read of the posted row returns its line. The line names the row and
+# the verdict only. Why a file each and not one log: see _store_verdict.
+_SHADOW_VERDICT_DIR = os.path.join(tempfile.gettempdir(), "blackboard-shadow-verdicts")
+# The word a check writes before it asks, so an older line for the same row
+# cannot read as this post's verdict. It is written only here, never copied
+# from a referee answer: _verdict_for_caller refuses it as an answer.
+_VERDICT_PENDING = "pending"
+# A reader with the file open makes Windows refuse the swap. Try again briefly.
+_VERDICT_REPLACE_TRIES = 5
+_VERDICT_REPLACE_WAIT_S = 0.01
+# Words this file owns. A referee that answers one of these is unreachable,
+# because the stored line would otherwise be ambiguous about who wrote it.
+_VERDICT_RESERVED = frozenset({"unavailable", _VERDICT_PENDING})
+# A row id in the board's own shape, which is what may be written to the
+# durable log as it stands. The id comes from the caller, and this log
+# outlives the process, so anything else is stored as a digest instead.
+# No dot: a dot is what carries a credential's three parts, an address and a
+# host name, and no board id this fleet posts has ever needed one.
+_ROW_ID_SAFE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}\Z")
 # The referee accepts a payload hash only in this shape. Anything else is refused
 # before a mint and before a post.
 _PAYLOAD_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -492,45 +509,94 @@ def _shadow_ask(referee, source_tag, row_id, payload_sha256):
     return verdict
 
 
-def _drop_verdict(row_id):
-    """Remove stored lines for this row so the next store is the one just made."""
+def _verdict_key(row_id):
+    """What names this row in the durable log.
+
+    The row id is the caller's text and this file stays on disk after the
+    process exits, so an id carrying an address, a host or a credential
+    would be left there. An id in the board's own shape is written as it
+    stands, because a reader has to recognise it. Anything else is written
+    as a digest of itself: a later read of the same row computes the same
+    digest and finds the line, and none of the text is stored.
+    """
     if not isinstance(row_id, str) or not row_id:
-        return
-    prefix = "row_id=%s verdict=" % row_id
-    path = _SHADOW_VERDICT_LOG
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            lines = fh.readlines()
-    except FileNotFoundError:
-        return
-    except OSError:
-        return
-    kept = [line for line in lines if not line.startswith(prefix)]
-    if len(kept) == len(lines):
-        return
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_CREAT, 0o600)
-        try:
-            os.write(fd, "".join(kept).encode("utf-8"))
-        finally:
-            os.close(fd)
-    except OSError:
-        pass
+        return None
+    if _ROW_ID_SAFE_RE.fullmatch(row_id):
+        return row_id
+    return "sha256-" + hashlib.sha256(row_id.encode("utf-8")).hexdigest()
+
+
+def _verdict_path(row_id):
+    """The file this row's verdict lives in, or None when there is no row."""
+    key = _verdict_key(row_id)
+    if not key:
+        return None
+    return os.path.join(_SHADOW_VERDICT_DIR, key + ".verdict")
 
 
 def _store_verdict(row_id, verdict):
-    """Append one line naming this row and this verdict. Nothing else is written."""
-    if not isinstance(row_id, str) or not row_id:
+    """Write this row's verdict as its own file. Nothing else is written.
+
+    ONE FILE PER ROW, AND THE WRITE IS A REPLACE. Not a design preference:
+    three shapes were tried and the first two lost records, measured on this
+    laptop rather than reasoned about.
+
+      - Reading one shared log, dropping this row's old lines and writing
+        the rest back lost the line a concurrent check had just written.
+      - Appending to one shared log lost 16 of 40 concurrent records.
+        O_APPEND on Windows seeks to the end before the write and does not
+        hold that position against another handle, so two writes land on
+        the same offset.
+      - A lock file around that append still lost 2 of 40: a writer that
+        keeps losing the race runs out of its bound and writes anyway, and
+        a bound that never gives up would hold the caller instead.
+
+    Rows do not share a file here, so there is no offset to race for and no
+    lock to starve on. A row's own two writes, pending and then the verdict,
+    come from one process in order, and the second replaces the first.
+    os.replace is atomic on both platforms: a reader sees one line or the
+    other, never half of one.
+    """
+    path = _verdict_path(row_id)
+    if not path:
         return
-    line = "row_id=%s verdict=%s\n" % (row_id, verdict)
+    line = "row_id=%s verdict=%s\n" % (_verdict_key(row_id), verdict)
+    tmp = None
     try:
-        fd = os.open(_SHADOW_VERDICT_LOG, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        os.makedirs(_SHADOW_VERDICT_DIR, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=_SHADOW_VERDICT_DIR, prefix=".writing-")
         try:
             os.write(fd, line.encode("utf-8"))
         finally:
             os.close(fd)
+        for attempt in range(_VERDICT_REPLACE_TRIES):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                # A reader has the file open. Windows refuses the swap while
+                # it does. The row is already posted; this wait is nobody's.
+                if attempt + 1 == _VERDICT_REPLACE_TRIES:
+                    break
+                time.sleep(_VERDICT_REPLACE_WAIT_S)
     except OSError:
         pass
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+def _begin_verdict(row_id):
+    """Mark this row as being checked, before the referee is asked.
+
+    This line is what an unfinished check leaves behind: a check that dies,
+    or never answers, reads as no verdict rather than as an older line for
+    the same id. It replaces deleting those lines, which is what lost a
+    concurrent record.
+    """
+    _store_verdict(row_id, _VERDICT_PENDING)
 
 
 def _posted_row_id(row):
@@ -549,17 +615,32 @@ def _shadow_record(row):
 
     The line is written when the check finishes and stays on disk after this
     process exits. It names the row id and the verdict.
+
+    The row's own file holds one line, and that line is its answer. A line of
+    "pending" means a check started and did not finish, so this returns None:
+    an unfinished check must not read as a verdict, and an older line for the
+    same id must not read as this one. A file whose line does not name this
+    row is not this row's record either.
     """
     try:
         row_id = _posted_row_id(row)
-        if not row_id:
+        path = _verdict_path(row_id)
+        if not path:
             return None
-        prefix = "row_id=%s verdict=" % row_id
-        found = None
-        with open(_SHADOW_VERDICT_LOG, "r", encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith(prefix):
-                    found = line.strip()
+        prefix = "row_id=%s verdict=" % _verdict_key(row_id)
+        with open(path, "r", encoding="utf-8") as fh:
+            found = fh.read().strip()
+        # EXACTLY ONE LINE, because each write replaces the file rather than
+        # adding to it. Two lines would mean something appended here, and an
+        # appended record is one that can be half-written or interleaved. A
+        # reader that quietly took the first or last line of such a file
+        # would hide that, so this refuses it instead.
+        if len(found.splitlines()) != 1:
+            return None
+        if not found.startswith(prefix):
+            return None
+        if found[len(prefix):] == _VERDICT_PENDING:
+            return None
         return found
     except Exception:
         return None
@@ -572,11 +653,15 @@ def _verdict_for_caller(verdict):
     a missing checker, is unreachable. The raw value is not returned, so a
     token cannot be printed. This word does not refuse, delay, queue, or
     retry the append.
+
+    A word this file owns is not accepted from a referee: an answer of
+    "pending" would otherwise be indistinguishable from the line a check
+    writes before it asks.
     """
     if isinstance(verdict, str) and verdict in _REFUSAL_WORDS:
         return "refused"
     if (isinstance(verdict, str) and _VERDICT_RE.fullmatch(verdict)
-            and verdict != "unavailable"):
+            and verdict not in _VERDICT_RESERVED):
         return verdict
     return "unreachable"
 
@@ -589,13 +674,15 @@ def _report_verdict(row_id, verdict):
     """
     verdict = _verdict_for_caller(verdict)
     print("shadow-check verdict=%s" % verdict, file=sys.stderr)
-    if isinstance(row_id, str) and row_id:
-        _drop_verdict(row_id)
-        _store_verdict(row_id, verdict)
+    _store_verdict(row_id, verdict)
 
 
 def _shadow_check(source_tag, row_id, payload):
     """Ask the referee in shadow mode. Never raises and never changes the append.
+
+    CALLED AFTER THE ROW IS CONFIRMED, never before the append. The post is
+    already on the board when this runs, so a slow referee costs the caller
+    time but cannot delay, hold or reorder a single post.
 
     Unset or empty GOV_REFEREE_URL skips the call with no log line. A URL whose
     scheme is not https is refused before a token is minted and before any
@@ -612,7 +699,7 @@ def _shadow_check(source_tag, row_id, payload):
             return
         # This post has no verdict yet. An older line for the same row id
         # must not read as the result of this check.
-        _drop_verdict(str(row_id))
+        _begin_verdict(str(row_id))
         # Refuse first. _shadow_ask is what mints a token and opens a connection.
         if not _referee_is_https(referee):
             _report_verdict(str(row_id), "skipped")
@@ -1211,22 +1298,29 @@ def main(require_sender_identity=False):
     if fitted["truncated"]:
         print("LONG PAYLOAD: %d chars -> truncated=1 (not stored)" % fitted["chars"])
     row[5] = payload
-    # Shadow only. A referee URL that is not https is skipped. A down referee,
-    # a slow one, a 500, or a mint failure logs a verdict and falls through.
-    # This call does not receive `row`, so it cannot rewrite the bytes that
-    # are about to be written.
+    # Shadow only, and NOTHING HERE TOUCHES THE NETWORK BEFORE THE POST.
     #
-    # GOV_CALLER_GCLOUD=1 does not mint on this side of the write. The https
-    # guard still runs now, before any child and before any mint. The mint and
-    # the shift call happen only after the read-back below confirms the row,
-    # in a child. This process reads the child's verdict line and prints it.
+    # The in-process check used to run on this line, before the append. It was
+    # bounded at 2s and fail-open, so it could not break a post, but a bound is
+    # still a wait: every post paid whatever the referee took, and a referee
+    # that merely answered slowly delayed every row on the board. The ruling is
+    # that the check never holds a post, so both paths now run after the
+    # read-back below confirms the row. A post is checked once it is a post.
+    #
+    # The arguments are taken here because `row` is final here and the check
+    # must see what was actually written. Neither path receives `row`, so
+    # neither can rewrite the bytes that go out.
+    #
+    # GOV_CALLER_GCLOUD=1 mints in a child. The https guard runs now, before
+    # any child and before any mint, because it is local and costs nothing.
     # A live single-flight lock skips that spawn. Flag off is the in-process
     # check and nothing else: no child.
     gcloud_shadow = None
+    shadow_args = None
     if _gcloud_caller_requested():
         gcloud_shadow = _prepare_gcloud_shadow(row[2], row[0], row[5])
     else:
-        _shadow_check(row[2], row[0], row[5])
+        shadow_args = (row[2], row[0], row[5])
     # tries=1 is deliberately explicit even though fetch() now enforces the same
     # rule for every append. The v1 bus does not dedup, and a googleusercontent
     # 404 on the redirect hop can be raised client-side AFTER the row has already
@@ -1304,12 +1398,15 @@ def main(require_sender_identity=False):
             print("READ-BACK OK: row present exactly once, %d cells" % len(r))
             print("  ts=%s from=%s cat=%s tag=%s" % (r[1], r[2], r[6], r[7]))
             print("  payload starts: %s" % str(r[5])[:80])
-            # One exact Row_ID match is the confirmation that the row landed.
-            # This is the only place the gcloud child starts. The process reads
-            # the child's verdict line before returning. A rejected body never
+            # One exact Row_ID match is the confirmation that the row landed,
+            # and it is the only place either check starts. The row is already
+            # on the board and already read back: whatever the referee does
+            # now, the post is not waiting on it. A rejected body never
             # reaches this as accepted.
             if append_accepted and gcloud_shadow is not None:
                 _spawn_shadow_child(gcloud_shadow)
+            elif append_accepted and shadow_args is not None:
+                _shadow_check(*shadow_args)
             return
         if len(hits) > 1:
             print("READ-BACK: DUPLICATE — %d copies of %s are on the board." % (len(hits), spec["row_id"]))

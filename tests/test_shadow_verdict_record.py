@@ -10,6 +10,7 @@ Run: python3 tests/test_shadow_verdict_record.py
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -80,20 +81,15 @@ class InProcessRecord(unittest.TestCase):
         from tests.test_append_shadow import ShadowAppend
         host = ShadowAppend("test_shift_body_is_the_client_shift_shape")
         host.setUp()
-        fd, log_path = tempfile.mkstemp(prefix="shadow-verdict-", suffix=".log")
-        os.close(fd)
-        os.unlink(log_path)
-        previous = append_mod._SHADOW_VERDICT_LOG
-        append_mod._SHADOW_VERDICT_LOG = log_path
+        box = tempfile.mkdtemp(prefix="shadow-verdict-")
+        previous = append_mod._SHADOW_VERDICT_DIR
+        append_mod._SHADOW_VERDICT_DIR = box
         try:
             run = host.exercise("ok", via="config")
             line = append_mod._shadow_record(run.row)
         finally:
-            append_mod._SHADOW_VERDICT_LOG = previous
-            try:
-                os.unlink(log_path)
-            except OSError:
-                pass
+            append_mod._SHADOW_VERDICT_DIR = previous
+            shutil.rmtree(box, ignore_errors=True)
             host.tearDown()
         self.assertIn("verdict=allow", str(line))
         self.assertIn("ROW-1", str(line))
@@ -102,12 +98,10 @@ class InProcessRecord(unittest.TestCase):
 
 class VerdictRecord(unittest.TestCase):
     def setUp(self):
-        self._log = append_mod._SHADOW_VERDICT_LOG
+        self._dir = append_mod._SHADOW_VERDICT_DIR
         self._wait = append_mod._SHADOW_CHILD_WAIT_S
-        fd, self.log_path = tempfile.mkstemp(prefix="shadow-verdict-", suffix=".log")
-        os.close(fd)
-        os.unlink(self.log_path)
-        append_mod._SHADOW_VERDICT_LOG = self.log_path
+        self.box = tempfile.mkdtemp(prefix="shadow-verdict-")
+        append_mod._SHADOW_VERDICT_DIR = self.box
         self._lock = append_mod._shadow_lock_path()
         try:
             os.unlink(self._lock)
@@ -115,16 +109,13 @@ class VerdictRecord(unittest.TestCase):
             pass
 
     def tearDown(self):
-        append_mod._SHADOW_VERDICT_LOG = self._log
+        append_mod._SHADOW_VERDICT_DIR = self._dir
         append_mod._SHADOW_CHILD_WAIT_S = self._wait
         try:
             os.unlink(self._lock)
         except OSError:
             pass
-        try:
-            os.unlink(self.log_path)
-        except OSError:
-            pass
+        shutil.rmtree(self.box, ignore_errors=True)
 
     def _child_stdout(self, posted):
         body = dict(_request())
@@ -148,7 +139,7 @@ class VerdictRecord(unittest.TestCase):
             wrapper.detach()
 
     def test_a_failed_check_does_not_keep_an_older_line(self):
-        with open(self.log_path, "w", encoding="utf-8") as fh:
+        with open(append_mod._verdict_path("ROW-1"), "w", encoding="utf-8") as fh:
             fh.write("row_id=ROW-1 verdict=deny\n")
         with mock.patch.object(
             append_mod, "_gov_referee", return_value="https://referee.example/check"
@@ -230,6 +221,155 @@ class VerdictRecord(unittest.TestCase):
         self.assertFalse(seen.get("killed"))
         self.assertEqual(b"shadow-check verdict=unreachable\n", err)
         self.assertNotIn(TOKEN.encode("ascii"), err)
+
+
+class TheCheckRunsAfterThePost(unittest.TestCase):
+    """The referee is not asked until the row is on the board.
+
+    A bounded, fail-open check still makes every post wait for the referee.
+    The ruling is that the check never holds a post, so the ask has to come
+    after the append and after the read-back that confirms it.
+    """
+
+    def test_the_referee_is_not_asked_before_the_row_goes_out(self):
+        from tests.test_append_shadow import ShadowAppend
+        host = ShadowAppend("test_shift_body_is_the_client_shift_shape")
+        host.setUp()
+        try:
+            run = host.exercise("ok", via="config")
+        finally:
+            host.tearDown()
+        # The check did run...
+        self.assertIn(b"shadow-check verdict=", run.stderr)
+        self.assertTrue(
+            [hit for hit in run.seen if hit["path"] == "/v1/shift"],
+            "the referee was never asked, so this case proves nothing")
+        # ...and not one referee request, the token mint included, had been
+        # answered when the row was sent.
+        self.assertEqual(
+            0, run.seen_at_append,
+            "the referee was asked before the post: the check is holding posts")
+
+    def test_a_slow_referee_does_not_delay_the_post(self):
+        from tests.test_append_shadow import ShadowAppend
+        host = ShadowAppend("test_shift_body_is_the_client_shift_shape")
+        host.setUp()
+        try:
+            run = host.exercise("slow", via="config")
+        finally:
+            host.tearDown()
+        self.assertEqual(
+            0, run.seen_at_append,
+            "a slow referee was asked before the post went out")
+
+
+class ConcurrentRecords(unittest.TestCase):
+    """Two checks at once keep both records.
+
+    The log used to be kept tidy by reading it, dropping a row's old lines
+    and writing the rest back. Two appends overlapping meant the second read
+    the file before the first had written, and its rewrite dropped the first
+    line. A verdict log that loses records cannot show that every post was
+    checked.
+    """
+
+    def setUp(self):
+        self._dir = append_mod._SHADOW_VERDICT_DIR
+        self.box = tempfile.mkdtemp(prefix="shadow-concurrent-")
+        append_mod._SHADOW_VERDICT_DIR = self.box
+
+    def tearDown(self):
+        append_mod._SHADOW_VERDICT_DIR = self._dir
+        shutil.rmtree(self.box, ignore_errors=True)
+
+    def test_no_record_is_lost_when_checks_overlap(self):
+        rows = ["ROW-CONCURRENT-%03d" % n for n in range(40)]
+        start = threading.Event()
+
+        def record(row_id):
+            start.wait(5)
+            append_mod._begin_verdict(row_id)
+            append_mod._report_verdict(row_id, "allow")
+
+        workers = [threading.Thread(target=record, args=(row_id,), daemon=True)
+                   for row_id in rows]
+        for worker in workers:
+            worker.start()
+        start.set()
+        for worker in workers:
+            worker.join(30)
+        missing = [row_id for row_id in rows
+                   if not append_mod._shadow_record(json.dumps([row_id]).encode("utf-8"))]
+        self.assertEqual([], missing, "records were lost while checks overlapped")
+
+
+class TheRecordCarriesNoSensitiveText(unittest.TestCase):
+    """The row id is the caller's text, and this file outlives the process."""
+
+    def setUp(self):
+        self._dir = append_mod._SHADOW_VERDICT_DIR
+        self.box = tempfile.mkdtemp(prefix="shadow-private-")
+        append_mod._SHADOW_VERDICT_DIR = self.box
+
+    def tearDown(self):
+        append_mod._SHADOW_VERDICT_DIR = self._dir
+        shutil.rmtree(self.box, ignore_errors=True)
+
+    def _stored(self):
+        """Every byte this check left on disk, the file names included.
+
+        A name is as durable as a line, and the row id is what names the
+        file, so an id in a name is the same leak as an id in a line.
+        """
+        out = []
+        for name in sorted(os.listdir(self.box)):
+            out.append(name)
+            with open(os.path.join(self.box, name), "r", encoding="utf-8") as fh:
+                out.append(fh.read())
+        return "\n".join(out)
+
+    def test_a_row_id_carrying_an_address_is_not_written_as_it_stands(self):
+        """Each id is checked against its OWN text, not a list of bad words.
+
+        Asserting that no dot is stored would pass or fail on the file
+        extension and say nothing about the id, which is how a privacy case
+        turns green while leaking. These fragments come from the ids below.
+        """
+        cases = (
+            ("ROW-someone@example.com", ("@", "someone", "example")),
+            ("ROW Authorization: Bearer hdr.body.sig",
+             ("authorization", "bearer", "hdr.body")),
+            ("hdr.gcloudshadowtoken.sig", ("gcloudshadowtoken",)),
+            ("ROW-https://referee.internal/check", ("://", "referee", "internal")),
+        )
+        for row_id, fragments in cases:
+            with self.subTest(row_id=row_id):
+                try:
+                    append_mod._report_verdict(row_id, "allow")
+                    stored = self._stored().lower()
+                    for fragment in fragments:
+                        self.assertNotIn(
+                            fragment, stored,
+                            "%r reached the durable record" % fragment)
+                    # And the record is still findable for that row.
+                    line = append_mod._shadow_record(json.dumps([row_id]).encode("utf-8"))
+                    self.assertIn("verdict=allow", str(line))
+                finally:
+                    shutil.rmtree(self.box, ignore_errors=True)
+                    os.makedirs(self.box, exist_ok=True)
+
+    def test_a_board_shaped_id_is_still_written_in_full(self):
+        row_id = "REVIEW-ASK-CONF935-73DEE294-20261207T0357Z"
+        append_mod._report_verdict(row_id, "allow")
+        self.assertIn(row_id, self._stored())
+
+
+class AnUnfinishedCheckIsNotAVerdict(unittest.TestCase):
+    """Pending is this file's own word and cannot come from a referee."""
+
+    def test_a_referee_answer_of_pending_is_not_accepted(self):
+        self.assertEqual("unreachable", append_mod._verdict_for_caller("pending"))
+        self.assertEqual("unreachable", append_mod._verdict_for_caller("unavailable"))
 
 
 if __name__ == "__main__":

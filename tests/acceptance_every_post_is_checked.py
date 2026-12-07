@@ -132,12 +132,34 @@ class TheHookStillCannotHurtACall(ShadowAppend):
         self.assertEqual([], run.seen, "the referee was asked with the hook off")
 
     def test_a6_no_secret_is_printed_by_any_of_it(self):
-        """A6. This repository is public. A verdict line may name a row; never a token or a URL."""
+        """A6. This repository is public. A verdict line may name a row; never a token or a URL.
+
+        WIDENED Dec 7 2026, on the reviewer's finding. A3 asked for a durable record and got one,
+        and this case went on reading only stdout and stderr. The record is the one piece of this
+        that outlives the process, so a secret reaching it is worse than one on a terminal, not
+        better: a terminal scrolls away. A6 now holds the record to the same bar, and the row id
+        is part of that, because the id is the caller's text and lands in the record verbatim.
+        """
         run = self.exercise("ok", via="config")
-        for blob in (run.stdout, run.stderr):
+        record = str(append_mod._shadow_record(run.row) or "")
+        self.assertTrue(record, "no record to check: A3 and A6 cannot both be honest here")
+        for blob in (run.stdout, run.stderr, record.encode("utf-8")):
             text = blob.decode("utf-8", "replace").lower()
             for word in ("bearer", "authorization", "id_token", "private_key", "secret"):
                 self.assertNotIn(word, text, "a secret-shaped word reached the output")
+        self.assertNotIn("://", record, "a URL reached the durable record")
+        # And a row id that carries something, because an id of ROW-1 proves nothing about an id
+        # that was pasted together by a caller.
+        loaded = self.exercise("ok", via="config", row={
+            "row_id": "ROW-owner@example.com-20261207T0400Z",
+            "source_tag": "writer",
+            "payload": "BCB|v=1|id=ROW-owner@example.com-20261207T0400Z|text=hello",
+        })
+        kept = str(append_mod._shadow_record(loaded.row) or "")
+        self.assertTrue(kept, "the record cannot be found for this row, so it was not recorded")
+        for fragment in ("@", "owner", "example.com"):
+            self.assertNotIn(
+                fragment, kept, "%r reached the durable record" % fragment)
 
 
 class HoldingARefusedPost(ShadowAppend):
