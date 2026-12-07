@@ -52,10 +52,13 @@ from tests.test_append_shadow import ShadowAppend, append_mod  # noqa: E402
 
 VERDICT = b"shadow-check verdict="
 
-# Whether a refused post should be HELD, rather than only logged, is a scope decision that has not
-# been made. Until it is, case B1 must not pass, and must not quietly vanish either: it reports
-# AWAITING SCOPE. Nobody builds enforcement before that decision.
-ENFORCEMENT_DECIDED = False
+# Whether a refused post is HELD or only logged is now settled: it is only logged. The check stays
+# shadow and fail-open, and there is no hold mode. B1 therefore stops reporting AWAITING SCOPE and
+# becomes a real case that pins the decision down: a refusing verdict changes the verdict line and
+# nothing else. Flipping this back to False would be a scope change, not a fix.
+ENFORCEMENT_DECIDED = True
+# What was decided. B1 asserts this, so a later build that adds holding turns B1 red.
+HOLDING_IS_IN_SCOPE = False
 
 
 class EveryPostIsChecked(ShadowAppend):
@@ -138,15 +141,31 @@ class TheHookStillCannotHurtACall(ShadowAppend):
 
 
 class HoldingARefusedPost(ShadowAppend):
-    """B1: enforcement. Out of scope until decided, so it fails closed rather than passing."""
+    """B1: a refused post. The scope is settled as shadow, so this case pins that down."""
 
-    def test_b1_a_refused_post_is_held_only_once_that_is_in_scope(self):
+    def test_b1_a_refused_post_is_logged_and_still_posted(self):
+        """B1. The referee answers 200 and REFUSES the row. The post must still go through.
+
+        This is the case that stops "checked" drifting into "gated" later. A refusal is a cleanly
+        answered verdict, not an error, so none of the A4 failure paths cover it: there the referee
+        is down, slow or broken. Here it works perfectly and says no, which is the one shape that
+        would tempt a build into holding the post.
+        """
         if not ENFORCEMENT_DECIDED:
-            self.skipTest(
-                "AWAITING SCOPE: whether a refused post is held, or only logged, is not decided."
-                " The check is shadow and fail-open by design, which is what a live call needs."
-                " Set ENFORCEMENT_DECIDED and write this case once the scope is settled.")
-        raise AssertionError("write this case from the settled scope before turning the flag on")
+            self.skipTest("AWAITING SCOPE: whether a refused post is held is not decided.")
+        self.assertFalse(
+            HOLDING_IS_IN_SCOPE,
+            "holding is out of scope: the check is shadow and fail-open, with no hold mode")
+
+        run = self.exercise("deny", via="config")
+
+        # The refusal was recorded...
+        self.assertIn(VERDICT, run.stderr, "a refusal must still produce one verdict line")
+        self.assertNotIn(
+            b"verdict=allow", run.stderr, "the refusal was reported as an allow")
+        # ...and it changed nothing else: the row was still sent.
+        self.assertTrue(run.row, "the refused post was not appended, so the hook held it")
+        self.assertLess(run.elapsed, 6.0, "the append waited on the referee")
 
 
 def own_cases(case):
