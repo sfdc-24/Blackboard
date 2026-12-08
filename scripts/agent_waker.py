@@ -153,6 +153,11 @@ REDIS, which you may read and write through your adapter, governed and audited:
 # The spend ceiling keeps its shape: --max still caps rows answered per pass, so
 # a pass is still at most three calls. Only the ceiling per call moved.
 DEFAULT_MAX_TOKENS = 4096
+# Ordinary passes deliberately have a short horizon even when a persisted
+# watermark is stale. Older work is visible only when an operator explicitly
+# asks for --catch-up; this keeps a dead cursor from turning each wake into a
+# paid tour of months of superseded nudges.
+DEFAULT_MAX_ROW_AGE_HOURS = 6
 
 AGENTS = {
     "foundry": {
@@ -589,7 +594,17 @@ def sender_of(row) -> str:
     return who or "ALL"
 
 
-def answered_on_board(rows, me: str) -> set:
+def _row_names_recipient(row, tag: str) -> bool:
+    """Whether a reply's visible target or BCB ``to=`` names this ask's sender."""
+    target = str(row[C_TARGET] if len(row) > C_TARGET else "")
+    if names_tag(target, tag):
+        return True
+    payload = str(row[C_PAYLOAD] if len(row) > C_PAYLOAD else "")
+    m = re.search(r"(?:^|\|)\s*to=([^|]*)", payload, re.I)
+    return bool(m and names_tag(m.group(1), tag))
+
+
+def answered_on_board(rows, me: str = None) -> set:
     """The bcb ids this agent has ALREADY answered according to the board itself.
 
     THE BOARD IS THE ONLY STORE THE RUNNERS SHARE, and that is why this exists. Measured on the
@@ -608,31 +623,46 @@ def answered_on_board(rows, me: str) -> set:
     scripts/bus_request.answered() already reads idempotency off the board for exactly this reason.
     This is that, a month late.
 
-    Free, because the rows are already in hand. Sound on the window, because a reply is always newer
-    than its ask and the window is open above - so an ask inside the window has its reply inside it
-    too.
+    The sender can be a human or another fleet agent. A response counts only when its BCB
+    ``answers=`` field exactly names this ask and its target names that ask's sender; text that
+    merely mentions the id is not a receipt. Free, because the rows are already in hand. A reply is
+    always newer than its ask, so any reply to an in-window ask is in the same read window.
     """
-    mine = set()
+    ask_senders = {}
     for row in rows:
         if len(row) <= C_PAYLOAD:
             continue
-        if str(row[C_SOURCE] if len(row) > C_SOURCE else "").strip().lower() != me.lower():
+        sender = sender_of(row).strip().lower()
+        if not sender or sender == "all":
+            continue
+        ask_senders.setdefault(bcb_id(row), set()).add(sender)
+
+    answered = set()
+    ask_phases = {"ASK", "DISPATCH", "REQUEST", "TASK"}
+    for row in rows:
+        if len(row) <= C_PAYLOAD:
             continue
         payload = str(row[C_PAYLOAD])
-        if WAKER_REPLY_MARK not in payload:
+        m = re.search(r"(?:^|\|)\s*answers=([^|]*)", payload, re.I)
+        if not m:
             continue
-        m = re.search(r"\banswers=([^|]*)", payload)
-        if m and m.group(1).strip():
-            mine.add(m.group(1).strip())
-    return mine
+        answer_id = m.group(1).strip()
+        if not answer_id or answer_id not in ask_senders:
+            continue
+        phase = re.search(r"(?:^|\|)\s*phase=([A-Za-z_]+)", payload, re.I)
+        if phase and phase.group(1).upper() in ask_phases:
+            continue
+        if any(_row_names_recipient(row, sender) for sender in ask_senders[answer_id]):
+            answered.add(answer_id)
+    return answered
 
 
-def select(rows, answered_ids, me: str):
+def select(rows, answered_ids, me: str, newer_than=None):
     """Newest row per BCB id, addressed to me, not already answered.
 
-    "Already answered" is the union of this runner's own state and what the BOARD shows this agent
-    has answered. The second term is the one that matters: the first is per-runner and two runners
-    exist."""
+    "Already answered" is the union of this runner's own state and a board reply addressed to the
+    original sender. The second term is the shared receipt that prevents parallel agents from
+    answering the same request twice."""
     groups = {}
     seen_count = {}
     on_board = answered_on_board(rows, me)
@@ -646,6 +676,8 @@ def select(rows, answered_ids, me: str):
         ts = parse_ts(row[C_TS])
         if ts is None:
             continue  # "Friday, September 4" and friends: skipped, never guessed
+        if newer_than is not None and ts < newer_than:
+            continue
         key = bcb_id(row)
         if key in answered_ids or key in on_board:
             continue
@@ -656,19 +688,12 @@ def select(rows, answered_ids, me: str):
         prev = groups.get(key)
         if prev is None or ts > prev["ts"]:
             groups[key] = {"ts": ts, "row": row}
-    # HIS MESSAGES GO FIRST, then oldest-first inside each band.
-    #
-    # Measured 2026-09-20: the first grok pass found 26 unanswered rows, and
-    # "Grok can you reply?" - sent by Mr Salam on WhatsApp at 2026-09-19T22:59Z
-    # and still unanswered sixteen hours later - sat eighth behind fleet
-    # chatter, three answers a pass. A person waiting on a reply is not the
-    # same as a queue of agent notes, and a doorbell that makes him wait three
-    # passes for an answer has not really rung.
-    #
-    # A whatsapp-sourced row IS him: that lane carries nothing else.
+    # NEWEST FIRST. A stalled cursor can expose months of re-asks; spending
+    # each pass on the oldest means today's request waits behind stale nudges
+    # and may be superseded again before it is reached. The six-hour default
+    # bounds that exposure; --catch-up is the deliberate operator override.
     out = sorted(groups.values(),
-                 key=lambda g: (0 if sender_of(g["row"]).lower() == "whatsapp" else 1,
-                                g["ts"]))
+                 key=lambda g: g["ts"], reverse=True)
     for g in out:
         g["reasks"] = seen_count[bcb_id(g["row"])] - 1
     return out
@@ -1005,9 +1030,12 @@ def main(argv=None) -> int:
                          "6 is deliberate: a 72-hour first look found 41 "
                          "distinct asks addressed to foundry, most of them "
                          "superseded nudges, and answering a three-day backlog "
-                         "at 3 a pass would spend a day saying stale things to "
-                         "a board that rolls over at 2000 rows. Raise it "
-                         "explicitly if the backlog is what you want.")
+                         "at 3 a pass would spend a day saying stale things. "
+                         "The ordinary six-hour age cap still applies; use "
+                         "--catch-up to include older rows.")
+    ap.add_argument("--catch-up", action="store_true",
+                    help="explicitly include backlog older than the default six-hour age cap; "
+                         "--max still bounds answers per pass")
     ap.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS,
                     dest="max_tokens",
                     help="token budget per model call (default %d). Thinking "
@@ -1023,12 +1051,26 @@ def main(argv=None) -> int:
 
     env = load_env()
     state = load_state(me)
-    since = state["watermark"] or (
-        datetime.now(timezone.utc) - timedelta(hours=args.since_hours)
-    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now = datetime.now(timezone.utc)
+    initial_since = now - timedelta(hours=args.since_hours)
+    watermark_dt = parse_ts(state.get("watermark"))
+    freshness_cutoff = None if args.catch_up else now - timedelta(hours=DEFAULT_MAX_ROW_AGE_HOURS)
+    if args.catch_up:
+        # Catch-up is the explicit recovery path for rows that normal age-capped
+        # passes deliberately leave behind. Ignore the ordinary watermark here:
+        # it may already have advanced during a prior capped pass.
+        since_dt = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    else:
+        # A stale persisted cursor must not silently turn an ordinary wake into
+        # a months-old backlog pass. Explicit --catch-up is the only bypass.
+        since_dt = max(watermark_dt or initial_since, freshness_cutoff)
+    since = since_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     data = read_since(env, since)
-    pending = select(data["rows"], set(state["answered_ids"]), me)
+    # Apply the same age limit locally as well as in the read cursor, so a bus
+    # implementation that returns older rows cannot spend calls on them.
+    pending = select(data["rows"], set(state["answered_ids"]), me,
+                     newer_than=freshness_cutoff)
     # Quarantine is not a receipt and not work. unknown_ids stay in the
     # cursor so a person can still see them, and they are not copied into
     # answered_ids. They have to leave the list BEFORE the per-pass cap:
@@ -1037,10 +1079,11 @@ def main(argv=None) -> int:
     unknown = set(state.get("unknown_ids") or [])
     if unknown:
         pending = [item for item in pending if bcb_id(item["row"]) not in unknown]
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    header = ("=== %s [%s] === since %s | board %s rows, %s in window, %d for %s"
-              % (stamp, me, since, data["total"], data["filtered"], len(pending), me))
+    mode = "catch-up" if args.catch_up else "age-capped %dh" % DEFAULT_MAX_ROW_AGE_HOURS
+    header = ("=== %s [%s] === since %s (%s) | board %s rows, %s in window, %d for %s"
+              % (stamp, me, since, mode, data["total"], data["filtered"], len(pending), me))
     print(header)
     log(me, header)
 
@@ -1070,8 +1113,10 @@ def main(argv=None) -> int:
     # A floor keeps both. Re-reading a row that is already in answered_ids
     # costs a wider window and nothing else - answered_ids is the dedupe, the
     # watermark is only the window.
-    floor_ts = None
-    for item in pending[: args.max]:
+    limit = max(0, args.max)
+    unprocessed = pending[limit:]
+    floor_ts = min((item["ts"] for item in unprocessed), default=None)
+    for item in pending[:limit]:
         row = item["row"]
         src_id = bcb_id(row)
         sender = sender_of(row)
@@ -1240,20 +1285,20 @@ def main(argv=None) -> int:
         if not newest_ts or ts > newest_ts:
             newest_ts = ts
 
-    left = max(0, len(pending) - args.max)
+    left = max(0, len(pending) - limit)
     if left:
         tail = "  %d more addressed to %s, left for the next pass" % (left, me)
         print(tail)
         log(me, tail)
 
     if floor_ts is not None and newest_ts:
-        # One second before the earliest failure, so that row is still inside
-        # the window next time. Never moves the watermark BACKWARD past where
-        # it already was: a floor older than the previous watermark would
-        # re-open rows this agent has already dealt with.
+        # One second before the earliest unprocessed row, so that row remains
+        # visible on the next pass. This may move the cursor backward during
+        # explicit catch-up; board receipts and answered_ids dedupe completed
+        # rows, while catch-up deliberately rereads the backlog from its start.
         cap = (floor_ts - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
         if cap < newest_ts:
-            held = max(cap, state["watermark"] or cap)
+            held = cap
             note = ("  watermark held at %s (earliest unanswered row was %s) "
                     "instead of %s" % (held, floor_ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
                                        newest_ts))

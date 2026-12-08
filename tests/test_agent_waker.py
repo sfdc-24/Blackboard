@@ -21,7 +21,10 @@ Run: python -m unittest tests.test_agent_waker -v
 
 import os
 import sys
+import tempfile
 import unittest
+from datetime import datetime, timezone
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 
@@ -149,13 +152,13 @@ class Selection(unittest.TestCase):
         rows = [row(OTHER, "gemini", "BCB|v=1|id=Z|ask=x", ts="Friday, September 4", rid="A")]
         self.assertEqual(aw.select(rows, set(), "gemini"), [])
 
-    def test_oldest_first_so_the_backlog_drains_in_order(self):
+    def test_newest_first_so_current_requests_do_not_wait_behind_backlog(self):
         rows = [
             row(OTHER, "gemini", "BCB|v=1|id=B2|ask=x", ts="2026-09-19T13:00:00Z", rid="B"),
             row(OTHER, "gemini", "BCB|v=1|id=A1|ask=x", ts="2026-09-19T09:00:00Z", rid="A"),
         ]
         picked = aw.select(rows, set(), "gemini")
-        self.assertEqual([p["row"][0] for p in picked], ["A", "B"])
+        self.assertEqual([p["row"][0] for p in picked], ["B", "A"])
 
 
 class Budget(unittest.TestCase):
@@ -287,28 +290,27 @@ class GrokLane(unittest.TestCase):
                         "must not collide with .grok_wa_inbox_state.json")
 
 
-class HisMessagesFirst(unittest.TestCase):
-    """A person waiting is not a queue of agent notes."""
+class NewestFirst(unittest.TestCase):
+    """A stalled watermark must not put today's request at the back of the queue."""
 
-    def test_whatsapp_outranks_older_fleet_chatter(self):
+    def test_newest_request_outranks_older_whatsapp_and_fleet_rows(self):
         rows = [
             row("claude-code-cli", "grok", "BCB|v=1|id=OLD-1|ask=x",
-                ts="2026-09-18T09:00:00Z", rid="OLD"),
+                ts="2026-09-19T23:00:00Z", rid="FLEET"),
             row("whatsapp", "Blackboard Alpha DB", "Grok can you reply?",
-                ts="2026-09-19T22:59:00Z", rid="HIM"),
+                ts="2026-09-19T22:59:00Z", rid="OLDER-WA"),
         ]
         picked = aw.select(rows, set(), "grok")
-        self.assertEqual(picked[0]["row"][0], "HIM",
-                         "his message must not wait behind the backlog")
+        self.assertEqual([item["row"][0] for item in picked], ["FLEET", "OLDER-WA"])
 
-    def test_two_of_his_still_drain_oldest_first(self):
+    def test_rows_are_strictly_newest_first(self):
         rows = [
-            row("whatsapp", "Blackboard Alpha DB", "Grok second",
-                ts="2026-09-19T23:10:00Z", rid="B"),
             row("whatsapp", "Blackboard Alpha DB", "Grok first",
                 ts="2026-09-19T22:59:00Z", rid="A"),
+            row("whatsapp", "Blackboard Alpha DB", "Grok second",
+                ts="2026-09-19T23:10:00Z", rid="B"),
         ]
-        self.assertEqual([p["row"][0] for p in aw.select(rows, set(), "grok")], ["A", "B"])
+        self.assertEqual([p["row"][0] for p in aw.select(rows, set(), "grok")], ["B", "A"])
 
 
 class PeerEcho(unittest.TestCase):
@@ -584,20 +586,31 @@ class TheBoardIsTheSharedDEDUPE(unittest.TestCase):
                   ts="2026-09-19T12:00:00Z", rid="ASK-2")
         self.assertEqual(1, len(aw.select([ask], set(), "gemini")))
 
-    def test_another_agents_reply_does_not_count_as_mine(self):
-        """grok answering ASK-3 must not stop gemini from answering it."""
+    def test_another_agents_reply_to_the_ask_sender_prevents_duplicate_answer(self):
         ask = row("claude-code-cli", "gemini;grok", "BCB|v=1|id=ASK-3|phase=ASK|text=q",
                   ts="2026-09-19T12:00:00Z", rid="ASK-3")
-        theirs = row("grok", "claude-code-cli;ALL",
-                     "BCB|v=1|id=GROK-WAKE-ASK-3|wakerreply=1|answers=ASK-3|text=a",
-                     ts="2026-09-19T12:01:00Z", rid="GROK-WAKE-ASK-3")
-        self.assertEqual(1, len(aw.select([ask, theirs], set(), "gemini")))
+        reply = row("grok", "claude-code-cli;ALL",
+                    "BCB|v=1|id=GROK-WAKE-ASK-3|phase=RESULT|answers=ASK-3|text=a",
+                    ts="2026-09-19T12:01:00Z", rid="GROK-WAKE-ASK-3")
+        self.assertEqual([], aw.select([ask, reply], set(), "gemini"))
 
-    def test_answered_on_board_reads_only_my_marked_replies(self):
-        mine = row("gemini", "x;ALL", "BCB|v=1|wakerreply=1|answers=A-1", rid="r1")
-        unmarked = row("gemini", "x;ALL", "BCB|v=1|answers=A-2", rid="r2")
-        other = row("grok", "x;ALL", "BCB|v=1|wakerreply=1|answers=A-3", rid="r3")
-        self.assertEqual({"A-1"}, aw.answered_on_board([mine, unmarked, other], "gemini"))
+    def test_answer_reference_not_addressed_to_sender_does_not_suppress(self):
+        ask = row("claude-code-cli", "gemini", "BCB|v=1|id=ASK-4|phase=ASK|text=q", rid="ASK-4")
+        reply = row("grok", "someone-else",
+                    "BCB|v=1|id=GROK-WAKE-ASK-4|phase=RESULT|answers=ASK-4|text=a",
+                    ts="2026-09-19T12:01:00Z", rid="GROK-WAKE-ASK-4")
+        self.assertEqual(1, len(aw.select([ask, reply], set(), "gemini")))
+
+    def test_answered_on_board_requires_exact_answer_and_original_sender_target(self):
+        ask = row("claude-code-cli", "gemini", "BCB|v=1|id=A-1|phase=ASK|text=q", rid="ask")
+        answered = row("grok", "claude-code-cli;ALL",
+                       "BCB|v=1|id=GROK-R|phase=RESULT|answers=A-1|text=a", rid="r1")
+        wrong_target = row("gemini", "someone-else",
+                           "BCB|v=1|id=R2|phase=RESULT|answers=A-2|text=a", rid="r2")
+        ask2 = row("claude-code-cli", "gemini", "BCB|v=1|id=A-2|phase=ASK|text=q", rid="ask2")
+        quoted = row("gemini", "claude-code-cli;ALL", "BCB|v=1|id=R3|text=answers=A-2", rid="r3")
+        self.assertEqual({"A-1"}, aw.answered_on_board(
+            [ask, answered, ask2, wrong_target, quoted], "gemini"))
 
     def test_the_reply_row_id_is_deterministic_which_is_why_this_matters(self):
         """Two answers to one ask cannot coexist: they are the same Row_ID by construction. The
@@ -787,6 +800,65 @@ class RedisRequests(unittest.TestCase):
         self.assertFalse(cfg.get("redis_requests"))
         self.assertNotIn("REDIS-OP", cfg["doctrine"])
         self.assertNotIn("Redis", aw.hands_note("foundry", cfg))
+
+
+class PassWindow(unittest.TestCase):
+    """Drive the real pass loop with external I/O boundaries kept local."""
+
+    NOW = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+
+    def run_pass(self, rows, args, watermark):
+        class FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls.fromtimestamp(self.NOW.timestamp(), tz or timezone.utc)
+
+        read_since = []
+        posted = []
+        with tempfile.TemporaryDirectory() as state_dir, \
+                mock.patch.dict(os.environ, {"BLACKBOARD_STATE_DIR": state_dir}), \
+                mock.patch.object(aw, "datetime", FrozenDateTime), \
+                mock.patch.object(aw, "load_env", return_value={"BUS_URL": "local", "BUS_SECRET": "test"}), \
+                mock.patch.object(aw, "read_since", side_effect=lambda env, since: (
+                    read_since.append(since) or {"rows": rows, "total": len(rows), "filtered": len(rows)})), \
+                mock.patch.object(aw, "call_agent", return_value=("synthetic answer", "test-route")), \
+                mock.patch.object(aw, "claim_answer", return_value=True), \
+                mock.patch.object(aw, "post_reply", side_effect=lambda *a, **kw: posted.append(kw["answers"]) or True), \
+                mock.patch.object(aw, "log", return_value=None):
+            aw.save_state("foundry", {"watermark": watermark, "answered_ids": []})
+            self.assertEqual(0, aw.main(["--agent", "foundry", "--max", "1"] + args))
+            saved = aw.load_state("foundry")
+        return read_since, posted, saved
+
+    def test_stale_watermark_is_age_capped_and_unprocessed_row_holds_cursor(self):
+        watermark = "2026-10-07T12:54:43Z"
+        old = row("claude-code-cli", "foundry", "BCB|v=1|id=OLD|phase=ASK|text=x",
+                  ts="2026-10-07T13:00:00Z", rid="OLD")
+        middle = row("claude-code-cli", "foundry", "BCB|v=1|id=MIDDLE|phase=ASK|text=x",
+                     ts="2026-12-08T10:00:00Z", rid="MIDDLE")
+        newest = row("claude-code-cli", "foundry", "BCB|v=1|id=NEWEST|phase=ASK|text=x",
+                     ts="2026-12-08T11:00:00Z", rid="NEWEST")
+        reads, posted, saved = self.run_pass([old, middle, newest], [], watermark)
+        self.assertEqual(["2026-12-08T06:00:00Z"], reads)
+        self.assertEqual(["NEWEST"], posted)
+        self.assertEqual("2026-12-08T09:59:59Z", saved["watermark"],
+                         "the pass must leave the older in-window row eligible")
+        self.assertNotIn("OLD", saved["answered_ids"])
+
+    def test_explicit_catch_up_ignores_advanced_watermark_and_keeps_backlog_eligible(self):
+        # A normal age-capped pass may already have advanced beyond old rows.
+        # Explicit catch-up must still expose those rows and rewind its cursor.
+        watermark = "2026-12-08T11:30:00Z"
+        old = row("claude-code-cli", "foundry", "BCB|v=1|id=OLD|phase=ASK|text=x",
+                  ts="2026-10-07T13:00:00Z", rid="OLD")
+        newest = row("claude-code-cli", "foundry", "BCB|v=1|id=NEWEST|phase=ASK|text=x",
+                     ts="2026-12-08T11:00:00Z", rid="NEWEST")
+        reads, posted, saved = self.run_pass([old, newest], ["--catch-up"], watermark)
+        self.assertEqual(["1970-01-01T00:00:00Z"], reads)
+        self.assertEqual(["NEWEST"], posted)
+        self.assertEqual("2026-10-07T12:59:59Z", saved["watermark"],
+                         "the cursor cannot jump past the unprocessed backlog row")
+        self.assertNotIn("OLD", saved["answered_ids"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
