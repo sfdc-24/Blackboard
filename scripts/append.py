@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,39 @@ _SHADOW_BODY_MAX = 16384
 _ID_TOKEN_LIFETIME_S = 3600.0
 _ID_TOKEN_REFRESH_EARLY_S = 300.0
 _VERDICT_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
+# A referee word that means the check would not allow the post. The post is
+# still appended. The caller's line says refused.
+_REFUSAL_WORDS = frozenset({
+    "deny", "denied", "refuse", "refused", "reject", "rejected",
+})
+# One durable file per checked row, outside the repo, named after the row. A
+# later read of the posted row returns its line. The line names the row and
+# the verdict only. Why a file each and not one log: see _store_verdict.
+_SHADOW_VERDICT_DIR = os.path.join(tempfile.gettempdir(), "blackboard-shadow-verdicts")
+# The word a check writes before it asks, so an older line for the same row
+# cannot read as this post's verdict. It is written only here, never copied
+# from a referee answer: _verdict_for_caller refuses it as an answer.
+_VERDICT_PENDING = "pending"
+# The word for a post that NO check was made on, because the box names no
+# referee or no caller account. It is written by _shadow_check, never copied
+# from a referee answer: _verdict_for_caller refuses it as an answer. This
+# exists so a misconfigured box is LOUD. Before it, that path returned with
+# no line and no record, and an unchecked post was indistinguishable from a
+# checked one. GOV_HOOK=0 is a different thing and stays silent: that is the
+# owner's off switch, and acceptance case A5 pins its silence.
+_VERDICT_UNCHECKED = "unchecked"
+# A reader with the file open makes Windows refuse the swap. Try again briefly.
+_VERDICT_REPLACE_TRIES = 5
+_VERDICT_REPLACE_WAIT_S = 0.01
+# Words this file owns. A referee that answers one of these is unreachable,
+# because the stored line would otherwise be ambiguous about who wrote it.
+_VERDICT_RESERVED = frozenset({"unavailable", _VERDICT_PENDING, _VERDICT_UNCHECKED})
+# A row id in the board's own shape, which is what may be written to the
+# durable log as it stands. The id comes from the caller, and this log
+# outlives the process, so anything else is stored as a digest instead.
+# No dot: a dot is what carries a credential's three parts, an address and a
+# host name, and no board id this fleet posts has ever needed one.
+_ROW_ID_SAFE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}\Z")
 # The referee accepts a payload hash only in this shape. Anything else is refused
 # before a mint and before a post.
 _PAYLOAD_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -437,15 +471,17 @@ def _shadow_post(referee, source_tag, row_id, deadline, token, payload_sha256):
         ),
         _budget(deadline),
     )
+    if status in (400, 403):
+        return "refused"
     if status != 200:
-        return "unavailable"
+        return "unreachable"
     parsed = json.loads(raw.decode("utf-8"))
     verdict = parsed.get("verdict") if isinstance(parsed, dict) else None
     if isinstance(verdict, str):
         verdict = verdict.strip().lower()
     if isinstance(verdict, str) and _VERDICT_RE.fullmatch(verdict):
         return verdict
-    return "unavailable"
+    return "unreachable"
 
 
 def _shadow_ask(referee, source_tag, row_id, payload_sha256):
@@ -481,8 +517,272 @@ def _shadow_ask(referee, source_tag, row_id, payload_sha256):
     return verdict
 
 
+def _verdict_key(row_id):
+    """What names this row in the durable log.
+
+    The row id is the caller's text and this file stays on disk after the
+    process exits, so an id carrying an address, a host or a credential
+    would be left there. An id in the board's own shape is written as it
+    stands, because a reader has to recognise it. Anything else is written
+    as a digest of itself: a later read of the same row computes the same
+    digest and finds the line, and none of the text is stored.
+    """
+    if not isinstance(row_id, str) or not row_id:
+        return None
+    if _ROW_ID_SAFE_RE.fullmatch(row_id):
+        return row_id
+    return "sha256-" + hashlib.sha256(row_id.encode("utf-8")).hexdigest()
+
+
+def _verdict_path(row_id):
+    """The file this row's verdict lives in, or None when there is no row."""
+    key = _verdict_key(row_id)
+    if not key:
+        return None
+    return os.path.join(_SHADOW_VERDICT_DIR, key + ".verdict")
+
+
+def _store_verdict(row_id, verdict):
+    """Write this row's verdict as its own file. Nothing else is written.
+
+    ONE FILE PER ROW, AND THE WRITE IS A REPLACE. Not a design preference:
+    three shapes were tried and the first two lost records, measured on this
+    laptop rather than reasoned about.
+
+      - Reading one shared log, dropping this row's old lines and writing
+        the rest back lost the line a concurrent check had just written.
+      - Appending to one shared log lost 16 of 40 concurrent records.
+        O_APPEND on Windows seeks to the end before the write and does not
+        hold that position against another handle, so two writes land on
+        the same offset.
+      - A lock file around that append still lost 2 of 40: a writer that
+        keeps losing the race runs out of its bound and writes anyway, and
+        a bound that never gives up would hold the caller instead.
+
+    Rows do not share a file here, so there is no offset to race for and no
+    lock to starve on. A row's own two writes, pending and then the verdict,
+    come from one process in order, and the second replaces the first.
+    os.replace is atomic on both platforms: a reader sees one line or the
+    other, never half of one.
+    """
+    path = _verdict_path(row_id)
+    if not path:
+        return
+    line = "row_id=%s verdict=%s\n" % (_verdict_key(row_id), verdict)
+    tmp = None
+    try:
+        os.makedirs(_SHADOW_VERDICT_DIR, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=_SHADOW_VERDICT_DIR, prefix=".writing-")
+        try:
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            os.close(fd)
+        for attempt in range(_VERDICT_REPLACE_TRIES):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                # A reader has the file open. Windows refuses the swap while
+                # it does. The row is already posted; this wait is nobody's.
+                if attempt + 1 == _VERDICT_REPLACE_TRIES:
+                    break
+                time.sleep(_VERDICT_REPLACE_WAIT_S)
+    except OSError:
+        pass
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+# THE FLEET'S COPY of a verdict (Blackboard 520, finding 2). The file above is
+# on this machine only: every agent here runs as the same user and can read it,
+# but an agent on another machine cannot. Where a store is named, the FINAL
+# verdict is written there as well, by the same name rule as the file, so any
+# agent with read access to that store can fetch it. "pending" is never sent:
+# one write per post, after the post.
+#
+# BOARD_VERDICT_URI wins, then the spill store's own settings, so a verdict
+# lands wherever a long post's spill lands. Nothing named: no fleet copy, and
+# scripts/post_verdict.py says so rather than implying one exists.
+_FLEET_VERDICT_ENVS = ("BOARD_VERDICT_URI", "BOARD_SPILL_URI", "BLACKBOARD_STATE_URI")
+_FLEET_VERDICT_TRIES = 2
+
+
+def _fleet_verdict_uri():
+    """The named store for verdicts, or "" when this box names none."""
+    for name in _FLEET_VERDICT_ENVS:
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _fleet_verdict_name(row_id):
+    """The object name for this row's verdict: the same key as the local file."""
+    key = _verdict_key(row_id)
+    return ("verdict-" + key) if key else None
+
+
+def _store_verdict_fleet(row_id, verdict):
+    """Write this row's final verdict to the named store. Never raises.
+
+    The store is compare-and-swap, so a re-check of the same row reads the
+    current generation and writes against it; a lost race is tried once more.
+    """
+    try:
+        uri = _fleet_verdict_uri()
+        name = _fleet_verdict_name(row_id)
+        if not uri or not name:
+            return
+        import state_store
+        store = state_store.open_store(uri)
+        record = {"row_id": _verdict_key(row_id), "verdict": verdict}
+        for _ in range(_FLEET_VERDICT_TRIES):
+            _, token = store.load(name)
+            try:
+                store.save(name, record, token)
+                return
+            except state_store.Conflict:
+                continue
+    except Exception:
+        return
+
+
+def _fleet_record(row_id):
+    """The fleet copy's line for this row, or None. Same shape as the file's."""
+    try:
+        uri = _fleet_verdict_uri()
+        name = _fleet_verdict_name(row_id)
+        if not uri or not name:
+            return None
+        import state_store
+        found, _ = state_store.open_store(uri).load(name)
+        if not isinstance(found, dict) or found.get("row_id") != _verdict_key(row_id):
+            return None
+        verdict = found.get("verdict")
+        if not isinstance(verdict, str) or not verdict or verdict == _VERDICT_PENDING:
+            return None
+        return "row_id=%s verdict=%s" % (_verdict_key(row_id), verdict)
+    except Exception:
+        return None
+
+
+def _begin_verdict(row_id):
+    """Mark this row as being checked, before the referee is asked.
+
+    This line is what an unfinished check leaves behind: a check that dies,
+    or never answers, reads as no verdict rather than as an older line for
+    the same id. It replaces deleting those lines, which is what lost a
+    concurrent record.
+    """
+    _store_verdict(row_id, _VERDICT_PENDING)
+
+
+def _posted_row_id(row):
+    """Row id of a posted sheet row, given as a list or as its JSON text."""
+    if isinstance(row, bytes):
+        row = row.decode("utf-8")
+    if isinstance(row, str):
+        row = json.loads(row)
+    if isinstance(row, (list, tuple)) and row and isinstance(row[0], str) and row[0]:
+        return row[0]
+    return None
+
+
+def _shadow_record(row):
+    """The durable verdict line for this posted row, or None.
+
+    The line is written when the check finishes and stays on disk after this
+    process exits. It names the row id and the verdict.
+
+    The row's own file holds one line, and that line is its answer. A line of
+    "pending" means a check started and did not finish, so this returns None:
+    an unfinished check must not read as a verdict, and an older line for the
+    same id must not read as this one. A file whose line does not name this
+    row is not this row's record either.
+    """
+    try:
+        row_id = _posted_row_id(row)
+        path = _verdict_path(row_id)
+        if not path:
+            return None
+        prefix = "row_id=%s verdict=" % _verdict_key(row_id)
+        with open(path, "r", encoding="utf-8") as fh:
+            found = fh.read().strip()
+        # EXACTLY ONE LINE, because each write replaces the file rather than
+        # adding to it. Two lines would mean something appended here, and an
+        # appended record is one that can be half-written or interleaved. A
+        # reader that quietly took the first or last line of such a file
+        # would hide that, so this refuses it instead.
+        if len(found.splitlines()) != 1:
+            return None
+        if not found.startswith(prefix):
+            return None
+        if found[len(prefix):] == _VERDICT_PENDING:
+            return None
+        return found
+    except Exception:
+        return None
+
+
+def _verdict_for_caller(verdict):
+    """The word the caller may see.
+
+    A refusal is refused. Anything that is not a usable verdict word, including
+    a missing checker, is unreachable. The raw value is not returned, so a
+    token cannot be printed. This word does not refuse, delay, queue, or
+    retry the append.
+
+    A word this file owns is not accepted from a referee: an answer of
+    "pending" would otherwise be indistinguishable from the line a check
+    writes before it asks.
+    """
+    if isinstance(verdict, str) and verdict in _REFUSAL_WORDS:
+        return "refused"
+    if (isinstance(verdict, str) and _VERDICT_RE.fullmatch(verdict)
+            and verdict not in _VERDICT_RESERVED):
+        return verdict
+    return "unreachable"
+
+
+def _report_verdict(row_id, verdict):
+    """Print one verdict line and store it for a later read of this row.
+
+    The append has its own path. This line does not hold it, skip it, queue
+    it, or send it again.
+    """
+    verdict = _verdict_for_caller(verdict)
+    print("shadow-check verdict=%s" % verdict, file=sys.stderr)
+    _store_verdict(row_id, verdict)
+    _store_verdict_fleet(row_id, verdict)
+
+
+def _report_unchecked(row_id):
+    """Say, and record, that NO check was made on this post.
+
+    For a box that names no referee or no caller account. The post is already
+    on the board; this changes nothing about it. It exists because the same
+    path used to return with no line and no record, so an unchecked post could
+    not be told from a checked one by any reader.
+
+    The word is this file's own, so it goes straight to the line and the
+    record. _report_verdict would pass it through _verdict_for_caller, which
+    refuses every reserved word as a referee answer and would turn this one
+    into "unreachable": a different and false claim.
+    """
+    print("shadow-check verdict=%s" % _VERDICT_UNCHECKED, file=sys.stderr)
+    _store_verdict(row_id, _VERDICT_UNCHECKED)
+    _store_verdict_fleet(row_id, _VERDICT_UNCHECKED)
+
+
 def _shadow_check(source_tag, row_id, payload):
     """Ask the referee in shadow mode. Never raises and never changes the append.
+
+    CALLED AFTER THE ROW IS CONFIRMED, never before the append. The post is
+    already on the board when this runs, so a slow referee costs the caller
+    time but cannot delay, hold or reorder a single post.
 
     Unset or empty GOV_REFEREE_URL skips the call with no log line. A URL whose
     scheme is not https is refused before a token is minted and before any
@@ -491,36 +791,49 @@ def _shadow_check(source_tag, row_id, payload):
     refreshed five minutes early. It is never printed or written to disk.
     The 2s cap covers only the HTTP call. A mint that overruns that bound is
     dropped. Every other outcome, including a failed token mint, is one
-    verdict line on stderr.
+    verdict line on stderr, and the same line is stored for the row.
     """
     try:
         referee = _gov_referee()
         if not referee:
+            # GOV_HOOK=0 is the owner's off switch and stays silent (A5).
+            # Anything else with no referee is a box that cannot check, and
+            # says so on every post (A7) rather than passing as checked.
+            if not _hook_off():
+                _report_unchecked(str(row_id))
             return
+        # This post has no verdict yet. An older line for the same row id
+        # must not read as the result of this check.
+        _begin_verdict(str(row_id))
         # Refuse first. _shadow_ask is what mints a token and opens a connection.
         if not _referee_is_https(referee):
-            print("shadow-check verdict=skipped", file=sys.stderr)
+            _report_verdict(str(row_id), "skipped")
             return
         verdict = _shadow_ask(
             referee, str(source_tag), str(row_id), _row_payload_sha256(payload))
-        if not _VERDICT_RE.fullmatch(verdict):
-            verdict = "unavailable"
-        print("shadow-check verdict=%s" % verdict, file=sys.stderr)
+        _report_verdict(str(row_id), verdict)
     except Exception:
         return
 
 
-# Opt-in laptop mint. Off unless GOV_CALLER_GCLOUD is exactly "1", and when it
+# Opt-in gcloud mint. Off unless GOV_CALLER_GCLOUD is exactly "1", and when it
 # is off the in-process metadata path above is the whole check. When it is on,
 # the https guard still runs in this process before any mint. The mint itself
-# and the 2s shift call run in a child after the read-back confirms the row,
-# and this process does not wait for that child, so a slow gcloud cannot hold
-# the append. One lock in the temp dir keeps a second append from starting another
+# and the 2s shift call run in a child after the read-back confirms the row.
+# The child writes one verdict line on its stdout. This process reads that
+# line only until the shadow bound, then prints it. A line that is not back
+# is unreachable. The process does not wait for the child to exit, so a slow
+# mint does not hold the append. The row is already confirmed. One lock in
+# the temp dir keeps a second append from starting another
 # mint while one is in flight. The child request travels on stdin, never on
 # argv. The token is gcloud's stdout: it is not printed, logged, written to
 # disk, or placed in another process's argv.
 _SHADOW_CHILD_ARG = "--shadow-child"
 _GCLOUD_MINT_TIMEOUT_S = 15
+# How long the parent waits for the child's one verdict line. Same bound as
+# the in-process check. Past it the line is unreachable and the parent
+# returns. The child is not joined.
+_SHADOW_CHILD_WAIT_S = _SHADOW_TIMEOUT_S
 # A lock younger than this is a live child. At this age it is stale and replaced.
 _GCLOUD_SHADOW_LOCK_S = 30.0
 _GCLOUD_SHADOW_LOCK_NAME = "blackboard-append-gcloud-shadow.lock"
@@ -678,7 +991,7 @@ def _prepare_gcloud_shadow(source_tag, row_id, payload):
         if not referee:
             return None
         if not _referee_is_https(referee):
-            print("shadow-check verdict=skipped", file=sys.stderr)
+            _report_verdict(str(row_id), "skipped")
             return None
         return {
             "referee": referee,
@@ -772,23 +1085,109 @@ def _release_shadow_lock(nonce):
         pass
 
 
+def _verdict_from_line(raw):
+    """The word after a child verdict line, or the raw text when it is not one.
+
+    The reporter accepts only a verdict word, so a token or any other line
+    the child wrote is not printed.
+    """
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            text = raw.decode("ascii").strip()
+        except Exception:
+            return "unavailable"
+    elif isinstance(raw, str):
+        text = raw.strip()
+    else:
+        return "unavailable"
+    prefix = "shadow-check verdict="
+    if text.startswith(prefix):
+        return text[len(prefix):]
+    return text
+
+
+def _write_child_verdict(verdict):
+    """One stdout line for the parent. A non-word becomes unreachable."""
+    verdict = _verdict_for_caller(verdict)
+    sys.stdout.buffer.write(("shadow-check verdict=%s\n" % verdict).encode("ascii"))
+    sys.stdout.buffer.flush()
+
+
+def _kill_shadow_child(proc):
+    """Stop a child that did not write its verdict line. Already gone is fine."""
+    if proc is None:
+        return
+    try:
+        if os.name != "nt":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _read_child_verdict(proc):
+    """One verdict word from the child, or unreachable if it is not here in time.
+
+    The process does not wait for the child to exit and does not stop it.
+    A slow mint cannot hold the append. The row is already confirmed.
+    """
+    stdout = getattr(proc, "stdout", None)
+    if stdout is None or not hasattr(stdout, "readline"):
+        return "unreachable"
+    holder = []
+
+    def read():
+        try:
+            holder.append(stdout.readline(256))
+        except Exception:
+            holder.append(b"")
+
+    worker = threading.Thread(target=read, name="shadow-verdict", daemon=True)
+    worker.start()
+    worker.join(_SHADOW_CHILD_WAIT_S)
+    if worker.is_alive() or not holder or not holder[0]:
+        # Closing a real pipe here waits on the read still in progress, which
+        # would hold the append until the child finished. A stand-in with no
+        # fd can be closed; that only wakes the stand-in.
+        try:
+            stdout.fileno()
+        except Exception:
+            try:
+                stdout.close()
+            except Exception:
+                pass
+        return "unreachable"
+    return _verdict_from_line(holder[0])
+
+
 def _spawn_shadow_child(request):
-    """Start the shadow child and return without waiting for it.
+    """Start the shadow child, read its verdict line, and print that line.
 
     A single-flight lock is taken first. A lock younger than 30s means a
-    child is already minting, so this spawn is skipped. A lock that is not
+    child is already minting, so this spawn is skipped and the post's verdict
+    is reported as unavailable. A lock that is not
     younger than 30s is stale and replaced. The request bytes, including the
     lock nonce, go to stdin. argv is only the interpreter, this file, and a
     mode flag. On Windows the child is created with CREATE_NO_WINDOW |
     CREATE_NEW_PROCESS_GROUP and not DETACHED_PROCESS: Windows ignores
     CREATE_NO_WINDOW when DETACHED_PROCESS is set, and a detached child has
     no console, so its gcloud subprocess opens a visible one. On POSIX the
-    child is a new session. Its stdout and stderr are discarded so nothing it
-    prints can join the append's output. The child releases the lock when it
-    finishes. If the child never starts, this process releases the lock.
+    child is a new session. Stdout is a pipe carrying one verdict line.
+    Stderr is discarded so a mint error cannot join the append's output.
+    The parent waits, bounded, for that line and prints it. The child
+    releases the lock when it finishes. If the child never starts, this
+    process releases the lock.
     """
+    row_id = request.get("row_id") if isinstance(request, dict) else None
     nonce = _acquire_shadow_lock()
     if nonce is None:
+        # Another child holds the lock, so this post is not checked. Say so and record it, so a reader
+        # never takes the silence for a check (Blackboard 520, Gemini HOLD at c56f5e5c).
+        _report_verdict(row_id, "unavailable")
         return
     try:
         body = dict(request)
@@ -796,12 +1195,12 @@ def _spawn_shadow_child(request):
         payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
     except Exception:
         _release_shadow_lock(nonce)
-        print("shadow-check verdict=unavailable", file=sys.stderr)
+        _report_verdict(row_id, "unavailable")
         return
     argv = [sys.executable, os.path.abspath(__file__), _SHADOW_CHILD_ARG]
     kwargs = {
         "stdin": subprocess.PIPE,
-        "stdout": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
         "stderr": subprocess.DEVNULL,
         "shell": False,
         "close_fds": True,
@@ -816,7 +1215,7 @@ def _spawn_shadow_child(request):
         proc = subprocess.Popen(argv, **kwargs)
     except Exception:
         _release_shadow_lock(nonce)
-        print("shadow-check verdict=unavailable", file=sys.stderr)
+        _report_verdict(row_id, "unavailable")
         return
     try:
         proc.stdin.write(payload)
@@ -827,26 +1226,27 @@ def _spawn_shadow_child(request):
             proc.stdin.close()
         except Exception:
             pass
-        try:
-            proc.kill()
-        except Exception:
-            pass
+        _kill_shadow_child(proc)
         _release_shadow_lock(nonce)
-        print("shadow-check verdict=unavailable", file=sys.stderr)
+        _report_verdict(row_id, "unavailable")
+        return
+    verdict = _read_child_verdict(proc)
+    _report_verdict(row_id, verdict)
 
 
 def _shadow_child_main():
-    """Read one shadow request from stdin, mint, call, exit.
+    """Read one shadow request from stdin, mint, call, write one verdict, exit.
 
     The https guard runs before either mint. A payload_sha256 that is not
     exactly 64 lowercase hex characters is refused before a mint and before
     a post: nothing is spawned, nothing is posted, and the refusal is one
-    line on stderr. Otherwise nothing is printed. The token must not reach
-    stdout, stderr, or a file, and the parent has already moved on. The
+    line on stderr. The referee's verdict is one line on stdout for the
+    parent. The token must not reach stdout, stderr, or a file. The
     single-flight lock is released on the way out, and only when this child
     still owns it.
     """
     nonce = None
+    verdict = "unavailable"
     try:
         raw = sys.stdin.buffer.read(_SHADOW_BODY_MAX + 1)
         if not raw or len(raw) > _SHADOW_BODY_MAX:
@@ -870,15 +1270,21 @@ def _shadow_child_main():
             return
         referee = referee.strip().rstrip("/")
         if not _referee_is_https(referee):
+            verdict = "skipped"
             return
         token = _mint_shadow_token(referee)
         if not token:
             return
         deadline = time.monotonic() + _SHADOW_TIMEOUT_S
-        _shadow_post(referee, source_tag, row_id, deadline, token, payload_sha256)
+        verdict = _shadow_post(
+            referee, source_tag, row_id, deadline, token, payload_sha256)
     except Exception:
-        return
+        verdict = "unavailable"
     finally:
+        try:
+            _write_child_verdict(verdict)
+        except Exception:
+            pass
         _release_shadow_lock(nonce)
 
 
@@ -1001,22 +1407,41 @@ def main(require_sender_identity=False):
     if fitted["truncated"]:
         print("LONG PAYLOAD: %d chars -> truncated=1 (not stored)" % fitted["chars"])
     row[5] = payload
-    # Shadow only. A referee URL that is not https is skipped. A down referee,
-    # a slow one, a 500, or a mint failure logs a verdict and falls through.
-    # This call does not receive `row`, so it cannot rewrite the bytes that
-    # are about to be written.
+    # Shadow only, and NOTHING HERE TOUCHES THE NETWORK BEFORE THE POST.
     #
-    # GOV_CALLER_GCLOUD=1 does not mint on this side of the write. The https
-    # guard still runs now, before any child and before any mint. The mint and
-    # the shift call happen only after the read-back below confirms the row,
-    # in a child this process does not wait for, so the append does not wait
-    # on gcloud. A live single-flight lock skips that spawn. Flag off is the
-    # in-process check and nothing else: no child.
+    # The in-process check used to run on this line, before the append. It was
+    # bounded at 2s and fail-open, so it could not break a post, but a bound is
+    # still a wait: every post paid whatever the referee took, and a referee
+    # that merely answered slowly delayed every row on the board. The ruling is
+    # that the check never holds a post, so both paths now run after the
+    # read-back below confirms the row. A post is checked once it is a post.
+    #
+    # The arguments are taken here because `row` is final here and the check
+    # must see what was actually written. Neither path receives `row`, so
+    # neither can rewrite the bytes that go out.
+    #
+    # GOV_CALLER_GCLOUD=1 mints in a child. The https guard runs now, before
+    # any child and before any mint, because it is local and costs nothing.
+    # A live single-flight lock skips that spawn. Flag off is the in-process
+    # check and nothing else: no child.
+    #
+    # THE WHOLE POST IS CHECKED, NOT THE ROW. A long post is fitted: row[5]
+    # becomes a pointer and the rest is spilled. Hashing row[5] reviewed only
+    # the pointer, so a long post's content was written with no referee
+    # review at all (Blackboard 520, finding 3). fitted["full"] is the whole
+    # payload, header included, the same bytes whose sha256 the spill stores,
+    # so a reader can tie the verdict to the spilled object (A8).
+    #
+    # A box with no referee goes in-process even when the gcloud child is
+    # requested: the in-process check is what reports "unchecked" (A7), and
+    # with no referee it touches no network.
+    checked_payload = fitted["full"]
     gcloud_shadow = None
-    if _gcloud_caller_requested():
-        gcloud_shadow = _prepare_gcloud_shadow(row[2], row[0], row[5])
+    shadow_args = None
+    if _gcloud_caller_requested() and _gov_referee():
+        gcloud_shadow = _prepare_gcloud_shadow(row[2], row[0], checked_payload)
     else:
-        _shadow_check(row[2], row[0], row[5])
+        shadow_args = (row[2], row[0], checked_payload)
     # tries=1 is deliberately explicit even though fetch() now enforces the same
     # rule for every append. The v1 bus does not dedup, and a googleusercontent
     # 404 on the redirect hop can be raised client-side AFTER the row has already
@@ -1094,11 +1519,15 @@ def main(require_sender_identity=False):
             print("READ-BACK OK: row present exactly once, %d cells" % len(r))
             print("  ts=%s from=%s cat=%s tag=%s" % (r[1], r[2], r[6], r[7]))
             print("  payload starts: %s" % str(r[5])[:80])
-            # One exact Row_ID match is the confirmation that the row landed.
-            # This is the only place the gcloud child starts. The process does
-            # not wait for it. A rejected body never reaches this as accepted.
+            # One exact Row_ID match is the confirmation that the row landed,
+            # and it is the only place either check starts. The row is already
+            # on the board and already read back: whatever the referee does
+            # now, the post is not waiting on it. A rejected body never
+            # reaches this as accepted.
             if append_accepted and gcloud_shadow is not None:
                 _spawn_shadow_child(gcloud_shadow)
+            elif append_accepted and shadow_args is not None:
+                _shadow_check(*shadow_args)
             return
         if len(hits) > 1:
             print("READ-BACK: DUPLICATE — %d copies of %s are on the board." % (len(hits), spec["row_id"]))

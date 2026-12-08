@@ -4,7 +4,9 @@ After a row is valid and before it is written, the writer may ask a referee.
 A referee that is down, slower than the 2s budget, or returns HTTP 500,
 400, or 403 must leave the append's own output and the written row
 byte-for-byte identical to a run that skips the call, and must not print
-the bearer token. 400 and 403 are logged as verdict=unavailable.
+the bearer token. 400 and 403 are logged as verdict=refused. A down,
+slow, or HTTP 500 referee is logged as verdict=unreachable. The append
+still lands. The verdict does not hold, skip, queue, or retry it.
 
 A referee URL whose scheme is not https is refused before a token is minted
 and before any call is made. The append still succeeds.
@@ -59,6 +61,11 @@ MAX_ELAPSED = 4.0
 ROW_ID = "ROW-1"
 SOURCE = "writer"
 PAYLOAD = "BCB|v=1|id=ROW-1|phase=RESULT|from=writer|to=writer"
+# What a post on a box with NO referee prints (Blackboard 520, finding 1). This used to be b"", and every
+# "matches a skipped call" case below took that silence as its reference: the suite was green BECAUSE of
+# the gap, since a post nobody checked was indistinguishable from one that was. A skip now says so. The
+# owner's off switch, GOV_HOOK=0, is a different thing and still prints nothing.
+UNCHECKED_LINE = b"shadow-check verdict=unchecked\n"
 
 
 class _Clock:
@@ -151,13 +158,22 @@ class _Stub(BaseHTTPRequestHandler):
             if self.server.mode in ("400", "403"):
                 self._reply(int(self.server.mode), json.dumps({"error": "refused"}))
                 return
+            if self.server.mode == "deny":
+                # A referee that answers cleanly and REFUSES the row. Not an error: a
+                # 200 with a refusing verdict. The check is shadow, so this must change
+                # the verdict line and nothing else.
+                self._reply(200, json.dumps({"verdict": "deny"}))
+                return
             self._reply(200, json.dumps({"verdict": "allow"}))
             return
         self._reply(404, "{}")
 
 
 class _Run:
-    def __init__(self, stdout, stderr, body, row, elapsed, seen, referee):
+    def __init__(self, stdout, stderr, body, row, elapsed, seen, referee,
+                 seen_at_append=0):
+        # Referee requests already answered when the append was sent.
+        self.seen_at_append = seen_at_append
         self.stdout = stdout
         self.stderr = stderr
         self.body = body
@@ -230,7 +246,8 @@ class ShadowAppend(unittest.TestCase):
     def exercise(self, mode, calls=1, via="env", row=None):
         append_mod._clear_id_token_cache()
         server = _Server(_Stub)
-        server.mode = mode if mode in ("500", "400", "403", "slow", "slow-mint") else "ok"
+        server.mode = mode if mode in (
+            "500", "400", "403", "slow", "slow-mint", "deny") else "ok"
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.assertTrue(server.ready.wait(2), "stub did not start")
@@ -243,7 +260,7 @@ class ShadowAppend(unittest.TestCase):
         referee = None
         if mode == "down":
             referee = "https://127.0.0.1:%d" % held.getsockname()[1]
-        elif mode in ("slow", "500", "400", "403", "ok", "slow-mint"):
+        elif mode in ("slow", "500", "400", "403", "ok", "slow-mint", "deny"):
             referee = "https://%s:%d" % (host, port)
         elif mode == "cleartext":
             referee = "http://127.0.0.1:%d" % held.getsockname()[1]
@@ -273,6 +290,10 @@ class ShadowAppend(unittest.TestCase):
         sent = {}
 
         def fetch(url, data=None, tries=None):
+            # How many referee requests had been answered by the moment the
+            # row went out. Zero is the contract: the check runs after the
+            # post, so nothing the referee does can delay a post.
+            sent["seen_at_append"] = len(server.seen)
             sent["body"] = json.dumps(data).encode("utf-8")
             sent["row"] = json.dumps(data["sheetRow"]).encode("utf-8")
             sent["sheet"] = list(data["sheetRow"])
@@ -321,13 +342,14 @@ class ShadowAppend(unittest.TestCase):
             elapsed,
             list(server.seen),
             referee,
+            sent.get("seen_at_append", 0),
         )
 
-    def assert_unchanged(self, skipped, got):
+    def assert_unchanged(self, skipped, got, verdict=b"unreachable"):
         self.assertEqual(skipped.stdout, got.stdout)
         self.assertEqual(skipped.body, got.body)
         self.assertEqual(skipped.row, got.row)
-        self.assertEqual(b"", skipped.stderr)
+        self.assertEqual(UNCHECKED_LINE, skipped.stderr)
         self.assertEqual([], skipped.seen)
         self.assertNotIn(ID_TOKEN.encode("utf-8"), got.stdout)
         self.assertNotIn(ID_TOKEN.encode("utf-8"), got.stderr)
@@ -340,7 +362,7 @@ class ShadowAppend(unittest.TestCase):
         self.assertNotIn(CALLER.encode("utf-8"), blob)
         if got.referee:
             self.assertNotIn(got.referee.encode("utf-8"), blob)
-        self.assertEqual(b"shadow-check verdict=unavailable\n", got.stderr)
+        self.assertEqual(b"shadow-check verdict=" + verdict + b"\n", got.stderr)
         self.assert_token_not_on_disk()
 
     def assert_token_not_on_disk(self):
@@ -459,10 +481,11 @@ class ShadowAppend(unittest.TestCase):
         self.assertEqual(1, len(shift))
         self.assertEqual(b"shadow-check verdict=allow\n", got.stderr)
 
-    def test_no_config_and_no_env_is_a_silent_skip(self):
+    def test_no_config_and_no_env_says_unchecked(self):
+        """Was test_no_config_and_no_env_is_a_silent_skip, which pinned the gap itself (Blackboard 520)."""
         got = self.exercise(None, via="config")
         self.assertEqual([], got.seen)
-        self.assertEqual(b"", got.stderr)
+        self.assertEqual(UNCHECKED_LINE, got.stderr)
 
     def test_a_discovered_referee_without_a_caller_stays_silent(self):
         self.use_config({"referee_url": "https://127.0.0.1:9"})
@@ -553,7 +576,7 @@ class ShadowAppend(unittest.TestCase):
     def test_http_400_matches_a_skipped_call(self):
         skipped = self.exercise(None)
         got = self.exercise("400")
-        self.assert_unchanged(skipped, got)
+        self.assert_unchanged(skipped, got, verdict=b"refused")
         self.assertLess(got.elapsed, MAX_ELAPSED)
         shift = [hit for hit in got.seen if hit["path"] == "/v1/shift"]
         self.assertEqual(1, len(shift))
@@ -562,7 +585,7 @@ class ShadowAppend(unittest.TestCase):
     def test_http_403_matches_a_skipped_call(self):
         skipped = self.exercise(None)
         got = self.exercise("403")
-        self.assert_unchanged(skipped, got)
+        self.assert_unchanged(skipped, got, verdict=b"refused")
         self.assertLess(got.elapsed, MAX_ELAPSED)
         shift = [hit for hit in got.seen if hit["path"] == "/v1/shift"]
         self.assertEqual(1, len(shift))

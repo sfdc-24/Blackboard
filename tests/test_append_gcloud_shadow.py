@@ -1,13 +1,17 @@
 """Opt-in gcloud mint for the shadow check.
 
 GOV_CALLER_GCLOUD=1, and only that value, mints the caller identity with
-gcloud when the metadata server is unavailable. The append does not wait:
-after the exact Row_ID read-back confirms the row, it starts a child and
-returns. An ok=false body, a missed read-back, or an exception starts no
-child. The child reads the request on stdin, mints, performs the existing
-2s shift call, and exits. A temp-dir lock younger than 30s skips that spawn; an older lock is
-replaced. The mint itself times out at 15s. Flag off spawns no child and
-does not call gcloud.
+gcloud when the metadata server is unavailable. After the exact Row_ID
+read-back confirms the row, a child mints and performs the shift call.
+The parent reads one verdict line if it arrives within the shadow bound,
+and otherwise prints unreachable without waiting for the child to exit.
+The row is already confirmed before the child starts. A refusal is a line,
+not a held post. An ok=false body, a missed
+read-back, or an exception starts no child. The child reads the request
+on stdin, mints, performs the existing 2s shift call, writes one verdict
+line, and exits. A temp-dir lock younger than 30s skips that spawn; an
+older lock is replaced. The mint itself times out at 15s. Flag off spawns
+no child and does not call gcloud.
 
 An http referee is refused before a child is started and before any mint.
 
@@ -327,7 +331,7 @@ class _GcloudAppend(unittest.TestCase):
                 self.assertFalse(os.path.exists(self._lock))
                 self.assertLess(elapsed, MAX_PARENT_S)
                 self.assertIn(b"READ-BACK OK", out)
-                self.assertIn(b"shadow-check verdict=unavailable\n", err)
+                self.assertIn(b"shadow-check verdict=unreachable\n", err)
                 self.assertNotIn(b"shadow-check verdict=skipped", err)
                 self.assert_token_absent(out, err)
                 self.assertNotIn(CALLER.encode("utf-8"), out + err)
@@ -339,6 +343,7 @@ class _GcloudAppend(unittest.TestCase):
         self.assertLess(elapsed, MAX_PARENT_S)
         self.assertLess(elapsed, SLEEP_S)
         self.assertIn(b"READ-BACK OK", out)
+        self.assertIn(b"shadow-check verdict=unreachable\n", err)
         self.assertEqual(1, len(self.calls))
         call = self.calls[0]
         child_argv = call["argv"]
@@ -347,7 +352,7 @@ class _GcloudAppend(unittest.TestCase):
             child_argv,
         )
         self.assertIs(call["stdin"], subprocess.PIPE)
-        self.assertIs(call["stdout"], subprocess.DEVNULL)
+        self.assertIs(call["stdout"], subprocess.PIPE)
         self.assertIs(call["stderr"], subprocess.DEVNULL)
         self.assertIs(call["shell"], False)
         if os.name == "nt":
@@ -403,11 +408,10 @@ class _GcloudAppend(unittest.TestCase):
         )
         self.assertNotIn(TOKEN, json.dumps(gcloud_argv))
         self._close_captures()
-        child_out = (self.record / "child-stdout").read_bytes()
         child_err = (self.record / "child-stderr").read_bytes()
         self.assertNotIn(STDERR_MARKER.encode("utf-8"), child_err)
-        self.assertNotIn(STDERR_MARKER.encode("utf-8"), child_out)
-        self.assert_token_absent(out, err, child_out, child_err, written, json.dumps(gcloud_argv))
+        self.assertNotIn(STDERR_MARKER.encode("utf-8"), err)
+        self.assert_token_absent(out, err, child_err, written, json.dumps(gcloud_argv))
         self.assertNotIn(TOKEN.encode("utf-8"), joined_argv.encode("utf-8"))
         self.assertNotIn(CALLER.encode("utf-8"), out + err)
         self.assertFalse(os.path.exists(self._lock))
@@ -445,6 +449,8 @@ class _GcloudAppend(unittest.TestCase):
         self.assertEqual([], self.calls)
         self.assertFalse((self.record / "started").exists())
         self.assertEqual(b"live", Path(self._lock).read_bytes())
+        # A skipped spawn is said, never silent: Gemini HOLD on Blackboard 520 at c56f5e5c.
+        self.assertEqual(b"shadow-check verdict=unreachable\n", err)
         self.assertIn(b"READ-BACK OK", out)
         self.assert_token_absent(out, err)
 
@@ -464,6 +470,7 @@ class _GcloudAppend(unittest.TestCase):
         self.assertGreater(os.path.getmtime(self._lock), stale_at + 30)
         self.assertNotIn(TOKEN.encode("utf-8"), Path(self._lock).read_bytes())
         self.assertIn(b"READ-BACK OK", out)
+        self.assertIn(b"shadow-check verdict=unreachable\n", err)
         self.assert_token_absent(out, err)
         self._stop(self.calls[0]["proc"])
 
@@ -552,7 +559,7 @@ class _GcloudAppend(unittest.TestCase):
         self.assertEqual(flags & DETACHED_PROCESS, 0)
         self.assertNotIn("start_new_session", captured["kwargs"])
         self.assertIs(captured["kwargs"]["shell"], False)
-        self.assertIs(captured["kwargs"]["stdout"], subprocess.DEVNULL)
+        self.assertIs(captured["kwargs"]["stdout"], subprocess.PIPE)
         self.assertIs(captured["kwargs"]["stderr"], subprocess.DEVNULL)
         self.assertEqual(TOKEN, token)
         self.assertEqual(15, captured["run_kwargs"]["timeout"])
@@ -693,6 +700,7 @@ class _GcloudAppend(unittest.TestCase):
         append_mod.read_rows = read_rows
         elapsed, _returned, out, err = self._run()
         self.assertLess(elapsed, MAX_PARENT_S)
+        self.assertIn(b"shadow-check verdict=unreachable\n", err)
         self.assertEqual(2, reads["n"])
         self.assertEqual(1, len(self.calls))
         self.assertEqual(
@@ -730,7 +738,7 @@ class _GcloudAppend(unittest.TestCase):
             append_mod, "_open", side_effect=fake_open
         ), mock.patch.object(
             append_mod.sys, "stdin", _Stdin(raw)
-        ):
+        ), redirect_stdout(io.StringIO()):
             append_mod._shadow_child_main()
         self.assertTrue(str(seen["url"]).endswith("/v1/shift"))
         return json.loads(seen["body"].decode("utf-8"))
@@ -838,7 +846,7 @@ class _GcloudAppend(unittest.TestCase):
                     append_mod.subprocess, "Popen", side_effect=note("spawn")
                 ), mock.patch.object(
                     append_mod.sys, "stdin", _Stdin(json.dumps(body).encode("utf-8"))
-                ), redirect_stderr(err):
+                ), redirect_stdout(io.StringIO()), redirect_stderr(err):
                     append_mod._shadow_child_main()
                 self.assertEqual(
                     "shadow-check refused payload_sha256\n", err.getvalue())
