@@ -60,12 +60,20 @@ _SHADOW_VERDICT_DIR = os.path.join(tempfile.gettempdir(), "blackboard-shadow-ver
 # cannot read as this post's verdict. It is written only here, never copied
 # from a referee answer: _verdict_for_caller refuses it as an answer.
 _VERDICT_PENDING = "pending"
+# The word for a post that NO check was made on, because the box names no
+# referee or no caller account. It is written by _shadow_check, never copied
+# from a referee answer: _verdict_for_caller refuses it as an answer. This
+# exists so a misconfigured box is LOUD. Before it, that path returned with
+# no line and no record, and an unchecked post was indistinguishable from a
+# checked one. GOV_HOOK=0 is a different thing and stays silent: that is the
+# owner's off switch, and acceptance case A5 pins its silence.
+_VERDICT_UNCHECKED = "unchecked"
 # A reader with the file open makes Windows refuse the swap. Try again briefly.
 _VERDICT_REPLACE_TRIES = 5
 _VERDICT_REPLACE_WAIT_S = 0.01
 # Words this file owns. A referee that answers one of these is unreachable,
 # because the stored line would otherwise be ambiguous about who wrote it.
-_VERDICT_RESERVED = frozenset({"unavailable", _VERDICT_PENDING})
+_VERDICT_RESERVED = frozenset({"unavailable", _VERDICT_PENDING, _VERDICT_UNCHECKED})
 # A row id in the board's own shape, which is what may be written to the
 # durable log as it stands. The id comes from the caller, and this log
 # outlives the process, so anything else is stored as a digest instead.
@@ -588,6 +596,79 @@ def _store_verdict(row_id, verdict):
             except OSError:
                 pass
 
+# THE FLEET'S COPY of a verdict (Blackboard 520, finding 2). The file above is
+# on this machine only: every agent here runs as the same user and can read it,
+# but an agent on another machine cannot. Where a store is named, the FINAL
+# verdict is written there as well, by the same name rule as the file, so any
+# agent with read access to that store can fetch it. "pending" is never sent:
+# one write per post, after the post.
+#
+# BOARD_VERDICT_URI wins, then the spill store's own settings, so a verdict
+# lands wherever a long post's spill lands. Nothing named: no fleet copy, and
+# scripts/post_verdict.py says so rather than implying one exists.
+_FLEET_VERDICT_ENVS = ("BOARD_VERDICT_URI", "BOARD_SPILL_URI", "BLACKBOARD_STATE_URI")
+_FLEET_VERDICT_TRIES = 2
+
+
+def _fleet_verdict_uri():
+    """The named store for verdicts, or "" when this box names none."""
+    for name in _FLEET_VERDICT_ENVS:
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _fleet_verdict_name(row_id):
+    """The object name for this row's verdict: the same key as the local file."""
+    key = _verdict_key(row_id)
+    return ("verdict-" + key) if key else None
+
+
+def _store_verdict_fleet(row_id, verdict):
+    """Write this row's final verdict to the named store. Never raises.
+
+    The store is compare-and-swap, so a re-check of the same row reads the
+    current generation and writes against it; a lost race is tried once more.
+    """
+    try:
+        uri = _fleet_verdict_uri()
+        name = _fleet_verdict_name(row_id)
+        if not uri or not name:
+            return
+        import state_store
+        store = state_store.open_store(uri)
+        record = {"row_id": _verdict_key(row_id), "verdict": verdict}
+        for _ in range(_FLEET_VERDICT_TRIES):
+            _, token = store.load(name)
+            try:
+                store.save(name, record, token)
+                return
+            except state_store.Conflict:
+                continue
+    except Exception:
+        return
+
+
+def _fleet_record(row_id):
+    """The fleet copy's line for this row, or None. Same shape as the file's."""
+    try:
+        uri = _fleet_verdict_uri()
+        name = _fleet_verdict_name(row_id)
+        if not uri or not name:
+            return None
+        import state_store
+        found, _ = state_store.open_store(uri).load(name)
+        if not isinstance(found, dict) or found.get("row_id") != _verdict_key(row_id):
+            return None
+        verdict = found.get("verdict")
+        if not isinstance(verdict, str) or not verdict or verdict == _VERDICT_PENDING:
+            return None
+        return "row_id=%s verdict=%s" % (_verdict_key(row_id), verdict)
+    except Exception:
+        return None
+
+
 def _begin_verdict(row_id):
     """Mark this row as being checked, before the referee is asked.
 
@@ -675,6 +756,25 @@ def _report_verdict(row_id, verdict):
     verdict = _verdict_for_caller(verdict)
     print("shadow-check verdict=%s" % verdict, file=sys.stderr)
     _store_verdict(row_id, verdict)
+    _store_verdict_fleet(row_id, verdict)
+
+
+def _report_unchecked(row_id):
+    """Say, and record, that NO check was made on this post.
+
+    For a box that names no referee or no caller account. The post is already
+    on the board; this changes nothing about it. It exists because the same
+    path used to return with no line and no record, so an unchecked post could
+    not be told from a checked one by any reader.
+
+    The word is this file's own, so it goes straight to the line and the
+    record. _report_verdict would pass it through _verdict_for_caller, which
+    refuses every reserved word as a referee answer and would turn this one
+    into "unreachable": a different and false claim.
+    """
+    print("shadow-check verdict=%s" % _VERDICT_UNCHECKED, file=sys.stderr)
+    _store_verdict(row_id, _VERDICT_UNCHECKED)
+    _store_verdict_fleet(row_id, _VERDICT_UNCHECKED)
 
 
 def _shadow_check(source_tag, row_id, payload):
@@ -696,6 +796,11 @@ def _shadow_check(source_tag, row_id, payload):
     try:
         referee = _gov_referee()
         if not referee:
+            # GOV_HOOK=0 is the owner's off switch and stays silent (A5).
+            # Anything else with no referee is a box that cannot check, and
+            # says so on every post (A7) rather than passing as checked.
+            if not _hook_off():
+                _report_unchecked(str(row_id))
             return
         # This post has no verdict yet. An older line for the same row id
         # must not read as the result of this check.
@@ -1315,12 +1420,24 @@ def main(require_sender_identity=False):
     # any child and before any mint, because it is local and costs nothing.
     # A live single-flight lock skips that spawn. Flag off is the in-process
     # check and nothing else: no child.
+    #
+    # THE WHOLE POST IS CHECKED, NOT THE ROW. A long post is fitted: row[5]
+    # becomes a pointer and the rest is spilled. Hashing row[5] reviewed only
+    # the pointer, so a long post's content was written with no referee
+    # review at all (Blackboard 520, finding 3). fitted["full"] is the whole
+    # payload, header included, the same bytes whose sha256 the spill stores,
+    # so a reader can tie the verdict to the spilled object (A8).
+    #
+    # A box with no referee goes in-process even when the gcloud child is
+    # requested: the in-process check is what reports "unchecked" (A7), and
+    # with no referee it touches no network.
+    checked_payload = fitted["full"]
     gcloud_shadow = None
     shadow_args = None
-    if _gcloud_caller_requested():
-        gcloud_shadow = _prepare_gcloud_shadow(row[2], row[0], row[5])
+    if _gcloud_caller_requested() and _gov_referee():
+        gcloud_shadow = _prepare_gcloud_shadow(row[2], row[0], checked_payload)
     else:
-        shadow_args = (row[2], row[0], row[5])
+        shadow_args = (row[2], row[0], checked_payload)
     # tries=1 is deliberately explicit even though fetch() now enforces the same
     # rule for every append. The v1 bus does not dedup, and a googleusercontent
     # 404 on the redirect hop can be raised client-side AFTER the row has already

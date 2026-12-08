@@ -61,6 +61,11 @@ MAX_ELAPSED = 4.0
 ROW_ID = "ROW-1"
 SOURCE = "writer"
 PAYLOAD = "BCB|v=1|id=ROW-1|phase=RESULT|from=writer|to=writer"
+# What a post on a box with NO referee prints (Blackboard 520, finding 1). This used to be b"", and every
+# "matches a skipped call" case below took that silence as its reference: the suite was green BECAUSE of
+# the gap, since a post nobody checked was indistinguishable from one that was. A skip now says so. The
+# owner's off switch, GOV_HOOK=0, is a different thing and still prints nothing.
+UNCHECKED_LINE = b"shadow-check verdict=unchecked\n"
 
 
 class _Clock:
@@ -344,7 +349,7 @@ class ShadowAppend(unittest.TestCase):
         self.assertEqual(skipped.stdout, got.stdout)
         self.assertEqual(skipped.body, got.body)
         self.assertEqual(skipped.row, got.row)
-        self.assertEqual(b"", skipped.stderr)
+        self.assertEqual(UNCHECKED_LINE, skipped.stderr)
         self.assertEqual([], skipped.seen)
         self.assertNotIn(ID_TOKEN.encode("utf-8"), got.stdout)
         self.assertNotIn(ID_TOKEN.encode("utf-8"), got.stderr)
@@ -476,10 +481,11 @@ class ShadowAppend(unittest.TestCase):
         self.assertEqual(1, len(shift))
         self.assertEqual(b"shadow-check verdict=allow\n", got.stderr)
 
-    def test_no_config_and_no_env_is_a_silent_skip(self):
+    def test_no_config_and_no_env_says_unchecked(self):
+        """Was test_no_config_and_no_env_is_a_silent_skip, which pinned the gap itself (Blackboard 520)."""
         got = self.exercise(None, via="config")
         self.assertEqual([], got.seen)
-        self.assertEqual(b"", got.stderr)
+        self.assertEqual(UNCHECKED_LINE, got.stderr)
 
     def test_a_discovered_referee_without_a_caller_stays_silent(self):
         self.use_config({"referee_url": "https://127.0.0.1:9"})

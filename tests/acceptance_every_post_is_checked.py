@@ -37,8 +37,10 @@ If a case here passes while a post is still going unchecked, the case is wrong. 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -48,7 +50,7 @@ for path in (ROOT, ROOT / "scripts", ROOT / "tests"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from tests.test_append_shadow import ShadowAppend, append_mod  # noqa: E402
+from tests.test_append_shadow import ROW_ID, SOURCE, ShadowAppend, append_mod  # noqa: E402
 
 VERDICT = b"shadow-check verdict="
 
@@ -160,6 +162,71 @@ class TheHookStillCannotHurtACall(ShadowAppend):
         for fragment in ("@", "owner", "example.com"):
             self.assertNotIn(
                 fragment, kept, "%r reached the durable record" % fragment)
+
+
+class TheThreeGapsAreClosed(ShadowAppend):
+    """A7 to A9: Blackboard 520's three findings, each pinned so its return turns a case red.
+
+    Written after review found the suite green while three holes stayed open. For finding 1 the suite was
+    green BECAUSE of the hole: tests/test_append_shadow.py pinned a box with no referee as silent
+    (test_no_config_and_no_env_is_a_silent_skip), and assert_unchanged, the reference every "fails open"
+    case compares against, defined a skipped call as one with empty stderr. Every class here inherits
+    those cases. Both now state the opposite contract: a skip says unchecked.
+    """
+
+    def test_a7_a_box_with_no_referee_says_so_on_every_post(self):
+        """A7. No referee named, hook not switched off: the post says UNCHECKED, on stderr and in the record.
+
+        Before the fix this path returned with no line and no record, so an unchecked post looked exactly
+        like a checked one to every reader.
+        """
+        run = self.exercise("none", via="config")       # the config names a caller and no referee
+        self.assertIn(b"shadow-check verdict=unchecked", run.stderr,
+                      "a post nobody checked went out with no word saying so")
+        self.assertEqual([], run.seen, "no referee is named, so none may be asked")
+        self.assertIn("verdict=unchecked", str(append_mod._shadow_record(run.row) or ""),
+                      "the unchecked post left no record a reader can find")
+
+    def test_a7b_a_referee_cannot_answer_unchecked(self):
+        """A7b. "unchecked" is this file's own word. A referee that answers it is unreachable, not unchecked."""
+        self.assertEqual("unreachable", append_mod._verdict_for_caller("unchecked"))
+
+    def test_a8_a_long_post_is_checked_whole_not_its_pointer(self):
+        """A8. The referee is given the hash of the WHOLE post, the bytes the spill stores, not the fitted row.
+
+        Before the fix the check hashed row[5] after fitting, which for a long post is a pointer, so the
+        long tail of a large post was written with no review of its content.
+        """
+        payload = "BCB|v=1|id=%s|phase=RESULT|from=writer|to=writer|text=%s" % (ROW_ID, "word " * 600)
+        run = self.exercise("ok", via="config",
+                            row={"row_id": ROW_ID, "source_tag": SOURCE, "payload": payload})
+        posted = json.loads(run.row)[5]
+        self.assertLess(len(posted), len(payload),
+                        "the row was not fitted, so this case proves nothing about a long post")
+        # The referee's shift body is {"request": {...}, "room", "epoch"}; the hash is inside "request".
+        asked = [json.loads(s["body"])["request"] for s in run.seen
+                 if s.get("body") and b"payload_sha256" in s["body"]]
+        self.assertTrue(asked, "the referee was never asked about the long post")
+        whole = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        self.assertEqual(whole, asked[-1]["payload_sha256"],
+                         "the referee reviewed something other than the whole post")
+        self.assertNotEqual(hashlib.sha256(posted.encode("utf-8")).hexdigest(), whole)
+
+    def test_a9_a_verdict_is_readable_by_a_process_that_did_not_write_it(self):
+        """A9. Another process, the reader script, finds the verdict in the named store.
+
+        The record used to be reachable only from inside the writing process. A reader that runs in its own
+        process is the test, because that is what another agent is.
+        """
+        self.exercise("ok", via="config")
+        self.assertIn("verdict=", str(append_mod._fleet_record(ROW_ID) or ""),
+                      "no fleet copy was written")
+        reader = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts" / "post_verdict.py"), ROW_ID],
+            capture_output=True, text=True, env=dict(os.environ), timeout=60)
+        self.assertEqual(0, reader.returncode, reader.stdout + reader.stderr)
+        self.assertIn("fleet: row_id=%s verdict=" % ROW_ID, reader.stdout)
+        self.assertNotIn("://", reader.stdout, "the reader printed a URL; this repository is public")
 
 
 class HoldingARefusedPost(ShadowAppend):
