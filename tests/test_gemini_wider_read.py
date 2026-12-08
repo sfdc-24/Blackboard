@@ -346,7 +346,7 @@ class Finding1TheReplyIsScrubbedBeforeTheBoard(unittest.TestCase):
                                       lambda me, cfg, text, *a, **k: posted.append(text) or True), \
                     mock.patch.object(aw, "state_path", lambda me: os.path.join(tmp, ".g.json")), \
                     mock.patch.object(aw.okf_land, "land", lambda **k: landed or {"skipped": "test"}):
-                aw.main(["--agent", "gemini", "--max", "1"])
+                aw.main(["--agent", "gemini", "--max", "1", "--catch-up"])
         finally:
             aw.AGENTS["gemini"]["module"] = saved_module
             aw.sys.modules.pop("fake_scrub_adapter", None)

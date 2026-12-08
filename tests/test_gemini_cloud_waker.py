@@ -404,10 +404,13 @@ class QuarantineDoesNotStarveNewWork(unittest.TestCase):
 
         aw.post_reply = post_reply
         try:
+            # --catch-up: this fixture's rows are fixed 2026-09 timestamps and PR 521
+            # added a six-hour age cap. The quarantine behaviour under test is the same
+            # either way; without the flag the rows are simply outside the window.
             main.run(store=store, waker=aw, board_contains=lambda rid: False,
-                     argv=["--agent", "gemini", "--max", "3"])
+                     argv=["--agent", "gemini", "--max", "3", "--catch-up"])
             main.run(store=store, waker=aw, board_contains=lambda rid: False,
-                     argv=["--agent", "gemini", "--max", "3"])
+                     argv=["--agent", "gemini", "--max", "3", "--catch-up"])
         finally:
             aw.AGENTS["gemini"]["module"] = saved_module
             aw.read_since, aw.load_env, aw.log, aw.post_reply = saved
@@ -930,15 +933,23 @@ class RepoContextForGemini(unittest.TestCase):
         self.rc.context_for = lambda text, env=None, get=None: (
             "REPOSITORY CONTEXT fake for Blackboard #297" if "Blackboard #297" in text else "")
         try:
-            aw.main(["--agent", "gemini", "--max", "3"])
+            aw.main(["--agent", "gemini", "--max", "3", "--catch-up"])
         finally:
             aw.read_since, aw.load_env, aw.log, aw.post_reply, aw.state_path = saved
             aw.AGENTS["gemini"]["module"] = saved_module
             self.rc.context_for = saved_context
             aw.sys.modules.pop("fake_repo_context_adapter", None)
         self.assertEqual(2, len(prompts))
-        self.assertIn("---\n\nREPOSITORY CONTEXT fake for Blackboard #297", prompts[0])
-        self.assertNotIn("REPOSITORY CONTEXT", prompts[1])
+        # BY CONTENT, NOT BY POSITION. PR 521 answers the newest row first, so the
+        # prompt carrying the pull request is no longer prompts[0] - and the claim
+        # here was never about order: the row that names a pull request gets the
+        # context, and the row that names none gets none.
+        with_pr = [p for p in prompts if "review Blackboard #297" in p]
+        without_pr = [p for p in prompts if "no pull request named here" in p]
+        self.assertEqual(1, len(with_pr))
+        self.assertEqual(1, len(without_pr))
+        self.assertIn("---\n\nREPOSITORY CONTEXT fake for Blackboard #297", with_pr[0])
+        self.assertNotIn("REPOSITORY CONTEXT", without_pr[0])
 
     def test_the_image_carries_every_script_the_waker_imports(self):
         # A module on disk is not a module in the image (the conference Dockerfile dropped two
@@ -1004,7 +1015,8 @@ class APostThatOutlivesItsTimeout(unittest.TestCase):
         try:
             with mock.patch.object(aw.subprocess, "run", side_effect=hang), redirect_stdout(printed):
                 main.run(store=store, waker=aw, board_contains=lambda rid: False,
-                         argv=["--agent", "gemini", "--max", "3"])       # no exception: a clean pass
+                         # --catch-up for the same reason as above: a 2026-09 fixture.
+                         argv=["--agent", "gemini", "--max", "3", "--catch-up"])   # no exception: a clean pass
             # The whole pass says NOT CONFIRMED and claims neither failure nor delivery (Codex on #300).
             text = printed.getvalue()
             self.assertIn("post NOT CONFIRMED after 400 s", text)
