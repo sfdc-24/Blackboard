@@ -98,7 +98,14 @@ class WatermarkFloor(unittest.TestCase):
         ]
         rc = aw.main(["--agent", "grok", "--max", "3", "--since-hours", "999999"])
         self.assertEqual(rc, 0)
-        self.assertEqual(self.posted, ["WRK-0ba298fa", "CCC-CONSOLE-403-001"])
+        # NEWEST FIRST, and that is the point of PR 521, not an accident: a pass
+        # that walks a backlog oldest-first spends its --max budget on stale
+        # nudges and the newest ask waits. The live repro's order was
+        # chronological because the old code answered chronologically; the
+        # failure it proves is unchanged either way, because the floor is taken
+        # from the row that failed, not from the order it was reached in.
+        self.assertEqual(self.posted, ["CCC-CONSOLE-403-001", "WRK-0ba298fa"],
+                         "the newest ask is answered first; the 16:01 row failed between them")
 
         st = self._state()
         self.assertNotIn("CCC-RW-PROOF-001", st["answered_ids"],
@@ -124,8 +131,9 @@ class WatermarkFloor(unittest.TestCase):
             row("A-2", "2026-09-20T16:02:00Z"),
         ]
         aw.main(["--agent", "grok", "--max", "3", "--since-hours", "999999"])
-        self.assertEqual(self.posted, ["A-1", "A-2"])
-        self.assertEqual(self._state()["watermark"], "2026-09-20T16:02:00Z")
+        self.assertEqual(self.posted, ["A-2", "A-1"], "newest first (PR 521)")
+        self.assertEqual(self._state()["watermark"], "2026-09-20T16:02:00Z",
+                         "a pass with nothing left behind advances to the newest row it answered")
 
     def test_the_watermark_never_moves_backward(self):
         """A failure older than where the agent already is must not re-open

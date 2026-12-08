@@ -313,8 +313,12 @@ class PendingUntilTheJobFinishes(unittest.TestCase):
 
         def start(job):
             starts.append(job)
+            # --catch-up: these asks carry fixed 2026-09 timestamps and PR 521 added a
+            # six-hour age cap. Without it the waker selects nothing, answers nothing,
+            # and the pending list wakes a THIRD time - which is how this test first
+            # caught the change. The drain contract below is what is under test.
             cloud.run(store=store, waker=aw, board_contains=lambda rid: False,
-                      argv=["--agent", "gemini", "--max", "3"])
+                      argv=["--agent", "gemini", "--max", "3", "--catch-up"])
             return "exec-%d" % len(starts)
 
         # The second and third ticks read nothing. The fourth ask is already
@@ -341,11 +345,15 @@ class PendingUntilTheJobFinishes(unittest.TestCase):
 
         self.assertEqual(cloud.CURSOR, w.ROUTE_CURSORS["gemini-waker"])
         self.assertEqual(starts, ["gemini-waker", "gemini-waker"])
-        self.assertEqual(posts, ["ASK-1", "ASK-2", "ASK-3", "ASK-4"])
+        # EVERY ask answered EXACTLY ONCE across the two starts: that is the drain
+        # contract. PR 521 answers the newest row first, so the order within a pass
+        # is 4,3,2 then 1; the contract is the set and the count, not the sequence.
+        self.assertEqual(sorted(posts), ["ASK-1", "ASK-2", "ASK-3", "ASK-4"])
+        self.assertEqual(len(posts), 4, "exactly once each, no duplicate answer")
         # Each ask is phase=DISPATCH, so the cloud wrapper posts each answer as a RESULT (#297).
         self.assertEqual(phases, ["RESULT"] * 4)
         answered = store.slots[cloud.CURSOR][0].get("answered_ids") or []
-        self.assertEqual(answered, ["ASK-1", "ASK-2", "ASK-3", "ASK-4"])
+        self.assertEqual(sorted(answered), ["ASK-1", "ASK-2", "ASK-3", "ASK-4"])
 
 
 class ExecutionRunning(unittest.TestCase):
