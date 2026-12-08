@@ -449,6 +449,8 @@ class _GcloudAppend(unittest.TestCase):
         self.assertEqual([], self.calls)
         self.assertFalse((self.record / "started").exists())
         self.assertEqual(b"live", Path(self._lock).read_bytes())
+        # A skipped spawn is said, never silent: Gemini HOLD on Blackboard 520 at c56f5e5c.
+        self.assertEqual(b"shadow-check verdict=unreachable\n", err)
         self.assertIn(b"READ-BACK OK", out)
         self.assert_token_absent(out, err)
 

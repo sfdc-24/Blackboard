@@ -1168,7 +1168,8 @@ def _spawn_shadow_child(request):
     """Start the shadow child, read its verdict line, and print that line.
 
     A single-flight lock is taken first. A lock younger than 30s means a
-    child is already minting, so this spawn is skipped. A lock that is not
+    child is already minting, so this spawn is skipped and the post's verdict
+    is reported as unavailable. A lock that is not
     younger than 30s is stale and replaced. The request bytes, including the
     lock nonce, go to stdin. argv is only the interpreter, this file, and a
     mode flag. On Windows the child is created with CREATE_NO_WINDOW |
@@ -1184,6 +1185,9 @@ def _spawn_shadow_child(request):
     row_id = request.get("row_id") if isinstance(request, dict) else None
     nonce = _acquire_shadow_lock()
     if nonce is None:
+        # Another child holds the lock, so this post is not checked. Say so and record it, so a reader
+        # never takes the silence for a check (Blackboard 520, Gemini HOLD at c56f5e5c).
+        _report_verdict(row_id, "unavailable")
         return
     try:
         body = dict(request)
