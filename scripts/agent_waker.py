@@ -652,14 +652,18 @@ def answered_on_board(rows, me: str = None) -> set:
         m = re.search(r"(?:^|\|)\s*answers=([^|]*)", payload, re.I)
         if not m:
             continue
-        answer_id = m.group(1).strip()
-        if not answer_id or answer_id not in ask_senders:
-            continue
         phase = re.search(r"(?:^|\|)\s*phase=([A-Za-z_]+)", payload, re.I)
         if phase and phase.group(1).upper() in ask_phases:
             continue
-        if any(_row_names_recipient(row, sender) for sender in ask_senders[answer_id]):
-            answered.add(answer_id)
+        # ONE REPLY CAN ANSWER SEVERAL ASKS: fleet agents post answers=ID1;ID2.
+        # Matching the whole field against a single ask id meant such a reply
+        # was a receipt for neither, and both asks were answered a second time
+        # (Gemini on PR 521). Each semicolon-separated id is its own receipt.
+        for answer_id in (part.strip() for part in m.group(1).split(";")):
+            if not answer_id or answer_id not in ask_senders:
+                continue
+            if any(_row_names_recipient(row, sender) for sender in ask_senders[answer_id]):
+                answered.add(answer_id)
     return answered
 
 
@@ -1159,7 +1163,12 @@ def main(argv=None) -> int:
     now = datetime.now(timezone.utc)
     initial_since = now - timedelta(hours=args.since_hours)
     watermark_dt = parse_ts(state.get("watermark"))
-    freshness_cutoff = None if args.catch_up else now - timedelta(hours=DEFAULT_MAX_ROW_AGE_HOURS)
+    # AN EXPLICIT --since-hours WIDER THAN THE CAP IS AN OPERATOR DECISION.
+    # Clamping it to the default made the flag a no-op above six hours: the
+    # read cursor asked for twelve and the local age filter threw the older
+    # half away (Gemini on PR 521). --catch-up stays the unbounded path.
+    age_cap_hours = max(args.since_hours, DEFAULT_MAX_ROW_AGE_HOURS)
+    freshness_cutoff = None if args.catch_up else now - timedelta(hours=age_cap_hours)
     if args.catch_up:
         # Catch-up is the explicit recovery path for rows that normal age-capped
         # passes deliberately leave behind. Ignore the ordinary watermark here:
@@ -1186,7 +1195,7 @@ def main(argv=None) -> int:
         pending = [item for item in pending if bcb_id(item["row"]) not in unknown]
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    mode = "catch-up" if args.catch_up else "age-capped %dh" % DEFAULT_MAX_ROW_AGE_HOURS
+    mode = "catch-up" if args.catch_up else "age-capped %gh" % age_cap_hours
     header = ("=== %s [%s] === since %s (%s) | board %s rows, %s in window, %d for %s"
               % (stamp, me, since, mode, data["total"], data["filtered"], len(pending), me))
     print(header)
@@ -1219,8 +1228,19 @@ def main(argv=None) -> int:
     # costs a wider window and nothing else - answered_ids is the dedupe, the
     # watermark is only the window.
     limit = max(0, args.max)
-    unprocessed = pending[limit:]
-    floor_ts = min((item["ts"] for item in unprocessed), default=None)
+    # THE FLOOR IS COMPUTED AFTER THE LOOP, NOT BEFORE IT.
+    #
+    # Gemini on PR 521, with a repro: taking it from pending[limit:] alone
+    # misses every row the loop itself leaves behind. Two pending rows under
+    # --max 3 - the newer posts, the older one's post is not confirmed and the
+    # loop breaks. pending[limit:] is empty, so the floor was None and the
+    # watermark advanced to the NEWER row, walking past the older one for good.
+    # That is the same loss this block exists to prevent, one layer in.
+    #
+    # So the floor's input is every pending row still missing from
+    # answered_ids when the loop ends, whether the loop skipped it, failed it,
+    # or never reached it at all.
+    floor_ts = None
     for item in pending[:limit]:
         row = item["row"]
         src_id = bcb_id(row)
@@ -1269,8 +1289,6 @@ def main(argv=None) -> int:
         # yet answered, holds the watermark so the row is not walked past.
         if not claim_answer(src_id):
             if src_id not in state["answered_ids"]:
-                if floor_ts is None or item["ts"] < floor_ts:
-                    floor_ts = item["ts"]
                 note = "  %s left for the run that owns it" % src_id
                 print(note)
                 log(me, note)
@@ -1281,8 +1299,6 @@ def main(argv=None) -> int:
             fail = "    %s could not answer: %s" % (me, route)
             print(fail)
             log(me, fail)
-            if floor_ts is None or item["ts"] < floor_ts:
-                floor_ts = item["ts"]
             continue
 
         # What the model says is posted to the board as it is, so a credential or an address it
@@ -1399,6 +1415,10 @@ def main(argv=None) -> int:
         ts = item["ts"].strftime("%Y-%m-%dT%H:%M:%SZ")
         if not newest_ts or ts > newest_ts:
             newest_ts = ts
+
+    answered_now = set(state["answered_ids"])
+    floor_ts = min((item["ts"] for item in pending
+                    if bcb_id(item["row"]) not in answered_now), default=None)
 
     left = max(0, len(pending) - limit)
     if left:

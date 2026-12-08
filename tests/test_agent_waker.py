@@ -807,7 +807,7 @@ class PassWindow(unittest.TestCase):
 
     NOW = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
 
-    def run_pass(self, rows, args, watermark):
+    def run_pass(self, rows, args, watermark, max_rows=1, post_fails=()):
         class FrozenDateTime(datetime):
             @classmethod
             def now(cls, tz=None):
@@ -823,10 +823,12 @@ class PassWindow(unittest.TestCase):
                     read_since.append(since) or {"rows": rows, "total": len(rows), "filtered": len(rows)})), \
                 mock.patch.object(aw, "call_agent", return_value=("synthetic answer", "test-route")), \
                 mock.patch.object(aw, "claim_answer", return_value=True), \
-                mock.patch.object(aw, "post_reply", side_effect=lambda *a, **kw: posted.append(kw["answers"]) or True), \
+                mock.patch.object(aw, "post_reply", side_effect=lambda *a, **kw: (
+                    False if kw["answers"] in post_fails
+                    else (posted.append(kw["answers"]) or True))), \
                 mock.patch.object(aw, "log", return_value=None):
             aw.save_state("foundry", {"watermark": watermark, "answered_ids": []})
-            self.assertEqual(0, aw.main(["--agent", "foundry", "--max", "1"] + args))
+            self.assertEqual(0, aw.main(["--agent", "foundry", "--max", str(max_rows)] + args))
             saved = aw.load_state("foundry")
         return read_since, posted, saved
 
@@ -859,6 +861,69 @@ class PassWindow(unittest.TestCase):
         self.assertEqual("2026-10-07T12:59:59Z", saved["watermark"],
                          "the cursor cannot jump past the unprocessed backlog row")
         self.assertNotIn("OLD", saved["answered_ids"])
+
+    def test_a_post_that_is_not_confirmed_holds_the_cursor_even_after_a_newer_row_posted(self):
+        """GEMINI, PR 521, FINDING 1 - and the exact repro it gave.
+
+        Both rows fit under --max, so pending[limit:] is EMPTY. The newer row
+        posts and advances the cursor; the older row's post is not confirmed
+        and the loop breaks. A floor taken BEFORE the loop is None here, so the
+        watermark went to 11:00:00Z and the 10:00:00Z row fell out of every
+        later window - the very loss the floor exists to prevent.
+        """
+        older = row("claude-code-cli", "foundry", "BCB|v=1|id=OLDER|phase=ASK|text=x",
+                    ts="2026-12-08T10:00:00Z", rid="OLDER")
+        newer = row("claude-code-cli", "foundry", "BCB|v=1|id=NEWER|phase=ASK|text=x",
+                    ts="2026-12-08T11:00:00Z", rid="NEWER")
+        _reads, posted, saved = self.run_pass(
+            [older, newer], [], "2026-12-08T09:00:00Z", max_rows=3, post_fails=("OLDER",))
+        self.assertEqual(["NEWER"], posted, "the newer row is answered first and posts")
+        self.assertNotIn("OLDER", saved["answered_ids"], "its post was never confirmed")
+        self.assertEqual("2026-12-08T09:59:59Z", saved["watermark"],
+                         "the cursor must stay below the row whose post was not confirmed")
+
+    def test_an_explicit_since_hours_wider_than_the_age_cap_is_honoured(self):
+        """GEMINI, PR 521, FINDING 2.
+
+        --since-hours 12 asked the bus for twelve hours and then the local age
+        filter threw away everything older than six, so the flag was a no-op
+        above its default and an operator could not widen a pass at all.
+        """
+        old_row = row("claude-code-cli", "foundry", "BCB|v=1|id=EIGHT-HOURS|phase=ASK|text=x",
+                      ts="2026-12-08T04:00:00Z", rid="EIGHT-HOURS")
+        reads, posted, saved = self.run_pass(
+            [old_row], ["--since-hours", "12"], "2026-12-07T00:00:00Z")
+        self.assertEqual(["2026-12-08T00:00:00Z"], reads,
+                         "twelve hours back, not clamped to six")
+        self.assertEqual(["EIGHT-HOURS"], posted,
+                         "a row inside the widened window is answered, not age-filtered")
+        self.assertIn("EIGHT-HOURS", saved["answered_ids"])
+
+
+class AReplyCanAnswerSeveralAsks(unittest.TestCase):
+    """GEMINI, PR 521, FINDING 3. Fleet agents post answers=ID1;ID2."""
+
+    def test_a_reply_naming_two_asks_is_a_receipt_for_both(self):
+        ask1 = row("claude-code-cli", "gemini", "BCB|v=1|id=M-1|phase=ASK|text=q", rid="ask1")
+        ask2 = row("claude-code-cli", "gemini", "BCB|v=1|id=M-2|phase=ASK|text=q", rid="ask2")
+        both = row("gemini", "claude-code-cli;ALL",
+                   "BCB|v=1|id=R-BOTH|phase=RESULT|answers=M-1;M-2|text=a",
+                   ts="2026-09-19T12:05:00Z", rid="rboth")
+        self.assertEqual({"M-1", "M-2"}, aw.answered_on_board([ask1, ask2, both], "gemini"),
+                         "a multi-answer reply is a receipt for every id it names")
+        self.assertEqual([], aw.select([ask1, ask2, both], set(), "gemini"),
+                         "so neither ask is answered a second time")
+
+    def test_an_id_the_reply_does_not_name_is_still_unanswered(self):
+        """The positive control: tokenising must not become a mute button."""
+        ask1 = row("claude-code-cli", "gemini", "BCB|v=1|id=M-3|phase=ASK|text=q", rid="ask3")
+        ask2 = row("claude-code-cli", "gemini", "BCB|v=1|id=M-4|phase=ASK|text=q", rid="ask4")
+        one = row("gemini", "claude-code-cli;ALL",
+                  "BCB|v=1|id=R-ONE|phase=RESULT|answers=M-3;M-99|text=a",
+                  ts="2026-09-19T12:05:00Z", rid="rone")
+        self.assertEqual({"M-3"}, aw.answered_on_board([ask1, ask2, one], "gemini"))
+        self.assertEqual(1, len(aw.select([ask1, ask2, one], set(), "gemini")))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
