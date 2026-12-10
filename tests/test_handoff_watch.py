@@ -316,6 +316,20 @@ class Unreadable(unittest.TestCase):
             self.assertEqual(run_main(["--rows-file", bad])[0], 2)
             self.assertEqual(run_main(["--rows-file", os.path.join(d, "absent.json")])[0], 2)
 
+    def test_a_named_sent_log_that_is_missing_or_unreadable_exits_2_not_ok(self):
+        # Codex HOLD on 290ff7cb: a missing --sent-log read as empty printed "0 posts logged" and OK.
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(hw, "read_board_rows", return_value=[]):
+            for bad in (os.path.join(d, "absent.tsv"), d):
+                rc, out = run_main(["--sent-log", bad])
+                self.assertEqual(rc, 2, out)
+                self.assertIn("SENT LOG UNREADABLE", out)
+                self.assertNotIn("OK:", out)
+            empty = os.path.join(d, "sent.tsv")
+            open(empty, "w", encoding="utf-8").close()
+            rc, out = run_main(["--sent-log", empty])
+            self.assertEqual(rc, 0, "an empty log that exists is readable: nothing was sent")
+            self.assertIn("0 posts logged", out)
+
     def test_a_sheet_row_becomes_the_watch_fields(self):
         cells = ["uuid-1", "2026-12-09T19:45:08.336715Z", "claude-code-cli", "ALL", "APPEND",
                  "BCB|v=1|id=REVIEW-ASK-1|phase=ASK|class=REVIEW|from=claude-code-cli|to=chatgpt-codex-desktop"
