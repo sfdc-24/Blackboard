@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "dotenv": "^16.4.5",
-    "ws": "^8.18.0"
+    "ws": "^8.23.0"
   },
   "optionalDependencies": {
     "@zoom/rtms": "^1.0.0"
