@@ -705,26 +705,74 @@ def _shadow_record(row):
     """
     try:
         row_id = _posted_row_id(row)
-        path = _verdict_path(row_id)
-        if not path:
+        word = _recorded_word(row_id)
+        if not word or word == _VERDICT_PENDING:
             return None
-        prefix = "row_id=%s verdict=" % _verdict_key(row_id)
-        with open(path, "r", encoding="utf-8") as fh:
-            found = fh.read().strip()
-        # EXACTLY ONE LINE, because each write replaces the file rather than
-        # adding to it. Two lines would mean something appended here, and an
-        # appended record is one that can be half-written or interleaved. A
-        # reader that quietly took the first or last line of such a file
-        # would hide that, so this refuses it instead.
-        if len(found.splitlines()) != 1:
-            return None
-        if not found.startswith(prefix):
-            return None
-        if found[len(prefix):] == _VERDICT_PENDING:
-            return None
-        return found
+        return "row_id=%s verdict=%s" % (_verdict_key(row_id), word)
     except Exception:
         return None
+
+
+def _recorded_word(row_id):
+    """The word this row's file holds now: "" for no file, None for no answer.
+
+    None covers a file that cannot be read and one that is not exactly one
+    line naming this row. Either way it is not a record this code can stand
+    behind, and a caller deciding whether to write over it must not.
+    """
+    path = _verdict_path(row_id)
+    if not path:
+        return None
+    found = None
+    for attempt in range(_VERDICT_REPLACE_TRIES):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                found = fh.read().strip()
+            break
+        except FileNotFoundError:
+            return ""
+        except PermissionError:
+            # Windows refuses the open while a writer swaps the file in.
+            if attempt + 1 == _VERDICT_REPLACE_TRIES:
+                return None
+            time.sleep(_VERDICT_REPLACE_WAIT_S)
+        except Exception:
+            return None
+    if found is None:
+        return None
+    # EXACTLY ONE LINE, because each write replaces the file rather than
+    # adding to it. Two lines would mean something appended here, and an
+    # appended record is one that can be half-written or interleaved. A
+    # reader that quietly took the first or last line of such a file
+    # would hide that, so this refuses it instead.
+    if len(found.splitlines()) != 1:
+        return None
+    prefix = "row_id=%s verdict=" % _verdict_key(row_id)
+    if not found.startswith(prefix):
+        return None
+    return found[len(prefix):]
+
+
+def _settle_verdict(row_id, verdict):
+    """Store a check's final word, only over this check's own "pending".
+
+    For an answer that arrives after the post has returned: the gcloud
+    child's, which can land tens of seconds later. The row's file is written
+    only while it reads "pending" or does not exist. Any other word there was
+    written after this check began, by a later post of the same row id, and
+    an older check must not replace it. Returns True when the word was
+    stored; the caller then writes the fleet copy, so the two stay in step.
+
+    The read and the replace are two steps. The only other writer this can
+    meet is a later post of the same id in the gap between them, and the
+    single-flight lock keeps a second child from being alive at all while
+    this one is, so that later post is one the lock skipped.
+    """
+    current = _recorded_word(row_id)
+    if current is None or (current and current != _VERDICT_PENDING):
+        return False
+    _store_verdict(row_id, verdict)
+    return True
 
 
 def _verdict_for_caller(verdict):
@@ -822,20 +870,25 @@ def _shadow_check(source_tag, row_id, payload):
 # and the 2s shift call run in a child after the read-back confirms the row.
 # The child writes one verdict line on its stdout. This process reads that
 # line only until the shadow bound, then prints it. A line that is not back
-# is unreachable. The process does not wait for the child to exit, so a slow
-# mint does not hold the append. The row is already confirmed. One lock in
-# the temp dir keeps a second append from starting another
-# mint while one is in flight. The child request travels on stdin, never on
-# argv. The token is gcloud's stdout: it is not printed, logged, written to
-# disk, or placed in another process's argv.
+# by then is "pending": the child is still working and will store its own
+# answer for the row when it has one. The process does not wait for the
+# child to exit, so a slow mint does not hold the append. The row is already
+# confirmed. One lock in the temp dir keeps a second append from starting
+# another mint while one is in flight. The child request travels on stdin,
+# never on argv. The token is gcloud's stdout: it is not printed, logged,
+# written to disk, or placed in another process's argv.
 _SHADOW_CHILD_ARG = "--shadow-child"
-_GCLOUD_MINT_TIMEOUT_S = 15
+# Measured on a Windows laptop: one impersonated mint took 8 to 30 seconds.
+# At 15 the mint often timed out, so no post from that box was ever checked.
+_GCLOUD_MINT_TIMEOUT_S = 45
 # How long the parent waits for the child's one verdict line. Same bound as
-# the in-process check. Past it the line is unreachable and the parent
-# returns. The child is not joined.
+# the in-process check. Past it the parent says pending and returns. The
+# child is not joined; it records the row's verdict itself.
 _SHADOW_CHILD_WAIT_S = _SHADOW_TIMEOUT_S
-# A lock younger than this is a live child. At this age it is stale and replaced.
-_GCLOUD_SHADOW_LOCK_S = 30.0
+# A lock younger than this is a live child. At this age it is stale and
+# replaced. It outlasts a child's whole life: the metadata probe (2s), the
+# mint (45s) and the shift call (2s), with room for the interpreter to start.
+_GCLOUD_SHADOW_LOCK_S = 60.0
 _GCLOUD_SHADOW_LOCK_NAME = "blackboard-append-gcloud-shadow.lock"
 
 
@@ -1011,9 +1064,9 @@ def _shadow_lock_path():
 def _acquire_shadow_lock():
     """Take the lock. Return its nonce, or None when a live child already holds it.
 
-    The file is opened with O_CREAT|O_EXCL. A lock younger than 30s means a
-    mint is in flight, and the caller skips the spawn. A lock that is not
-    younger than 30s is stale and replaced. The nonce is what this owner
+    The file is opened with O_CREAT|O_EXCL. A lock younger than
+    _GCLOUD_SHADOW_LOCK_S (60s) means a mint is in flight, and the caller
+    skips the spawn. An older lock is stale and replaced. The nonce is what this owner
     writes; only that owner may remove the file.
     """
     path = _shadow_lock_path()
@@ -1106,11 +1159,28 @@ def _verdict_from_line(raw):
     return text
 
 
-def _write_child_verdict(verdict):
+def _child_word(verdict):
+    """The word a shadow child's result may be, on its line and in the record.
+
+    "unavailable" is the child's own word for a check it could not make: no
+    token, or the call failed. It is kept as is, so the record says the
+    check was not made rather than that the referee was unreachable. Every
+    other value is judged as a referee answer: a reserved word, "pending"
+    included, or anything that is not a verdict word, is unreachable, so an
+    unfinished check can never be the final word and a token is never
+    printed or stored.
+    """
+    if verdict == "unavailable":
+        return verdict
+    return _verdict_for_caller(verdict)
+
+
+def _write_child_verdict(verdict, out=None):
     """One stdout line for the parent. A non-word becomes unreachable."""
-    verdict = _verdict_for_caller(verdict)
-    sys.stdout.buffer.write(("shadow-check verdict=%s\n" % verdict).encode("ascii"))
-    sys.stdout.buffer.flush()
+    verdict = _child_word(verdict)
+    out = out if out is not None else sys.stdout.buffer
+    out.write(("shadow-check verdict=%s\n" % verdict).encode("ascii"))
+    out.flush()
 
 
 def _kill_shadow_child(proc):
@@ -1130,7 +1200,12 @@ def _kill_shadow_child(proc):
 
 
 def _read_child_verdict(proc):
-    """One verdict word from the child, or unreachable if it is not here in time.
+    """One verdict word from the child, or None while the child is still working.
+
+    None means the bound passed with the child's line not yet written: a
+    mint can take far longer than the bound, and the child stores its own
+    answer when it has one. A child with no stdout, or one that closed it
+    without a line, failed outright, and that is unreachable.
 
     The process does not wait for the child to exit and does not stop it.
     A slow mint cannot hold the append. The row is already confirmed.
@@ -1149,7 +1224,7 @@ def _read_child_verdict(proc):
     worker = threading.Thread(target=read, name="shadow-verdict", daemon=True)
     worker.start()
     worker.join(_SHADOW_CHILD_WAIT_S)
-    if worker.is_alive() or not holder or not holder[0]:
+    if worker.is_alive():
         # Closing a real pipe here waits on the read still in progress, which
         # would hold the append until the child finished. A stand-in with no
         # fd can be closed; that only wakes the stand-in.
@@ -1160,34 +1235,80 @@ def _read_child_verdict(proc):
                 stdout.close()
             except Exception:
                 pass
+        return None
+    if not holder or not holder[0]:
         return "unreachable"
     return _verdict_from_line(holder[0])
+
+
+def _report_pending():
+    """Say that this post's check is still running. The record already says so.
+
+    The row's file was set to "pending" before the child started, so it is
+    not written again here: the child may have stored its answer in the
+    moment since the bound passed, and that answer must stand. Nothing goes
+    to the fleet copy, which only ever holds a final word.
+    """
+    print("shadow-check verdict=%s" % _VERDICT_PENDING, file=sys.stderr)
+
+
+def _report_child_verdict(row_id, verdict):
+    """Print the child's word and record it, unless the row has moved on.
+
+    The child stores its own answer before it writes its line, so this
+    usually finds the record already settled and writes nothing.
+    """
+    verdict = _child_word(verdict)
+    print("shadow-check verdict=%s" % verdict, file=sys.stderr)
+    if _settle_verdict(row_id, verdict):
+        _store_verdict_fleet(row_id, verdict)
+
+
+def _shadow_child_creationflags():
+    """Windows creation flags for the shadow child, most preferred first.
+
+    CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP and not DETACHED_PROCESS:
+    Windows ignores CREATE_NO_WINDOW when DETACHED_PROCESS is set, and a
+    detached child has no console, so its gcloud subprocess opens a visible
+    one. CREATE_BREAKAWAY_FROM_JOB first: a parent run inside a job that
+    kills its processes when it closes takes a child in the same job down
+    with it, and the child has to outlive the parent to record its answer.
+    Measured: in a kill-on-close job that allows breakaway, the child without
+    the flag died with the job and the child with it lived. A job that does
+    not allow breakaway refuses the spawn, so the plain flags come second.
+    """
+    base = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+    if breakaway:
+        return [base | breakaway, base]
+    return [base]
 
 
 def _spawn_shadow_child(request):
     """Start the shadow child, read its verdict line, and print that line.
 
-    A single-flight lock is taken first. A lock younger than 30s means a
-    child is already minting, so this spawn is skipped and the post's verdict
-    is reported as unavailable. A lock that is not
-    younger than 30s is stale and replaced. The request bytes, including the
+    A single-flight lock is taken first. A live lock means a child is
+    already minting, so this spawn is skipped and nothing will ever answer
+    for this post: it is reported and recorded as unreachable, a final word,
+    never as pending. A stale lock is replaced. The row's record is set to
+    pending before the child starts, so an answer the child stores later is
+    never written over by this process. The request bytes, including the
     lock nonce, go to stdin. argv is only the interpreter, this file, and a
-    mode flag. On Windows the child is created with CREATE_NO_WINDOW |
-    CREATE_NEW_PROCESS_GROUP and not DETACHED_PROCESS: Windows ignores
-    CREATE_NO_WINDOW when DETACHED_PROCESS is set, and a detached child has
-    no console, so its gcloud subprocess opens a visible one. On POSIX the
-    child is a new session. Stdout is a pipe carrying one verdict line.
-    Stderr is discarded so a mint error cannot join the append's output.
-    The parent waits, bounded, for that line and prints it. The child
-    releases the lock when it finishes. If the child never starts, this
-    process releases the lock.
+    mode flag. Windows creation flags: _shadow_child_creationflags. On POSIX
+    the child is a new session, so it outlives this process. Stdout is a
+    pipe carrying one verdict line. Stderr is discarded so a mint error
+    cannot join the append's output. The parent waits, bounded, for that
+    line and prints it; with no line by then it prints pending and returns,
+    and the child records its own answer. The child releases the lock when
+    it finishes. If the child never starts, this process releases the lock.
     """
     row_id = request.get("row_id") if isinstance(request, dict) else None
     nonce = _acquire_shadow_lock()
     if nonce is None:
         # Another child holds the lock, so this post is not checked. Say so and record it, so a reader
-        # never takes the silence for a check (Blackboard 520, Gemini HOLD at c56f5e5c).
-        _report_verdict(row_id, "unavailable")
+        # never takes the silence for a check (Blackboard 520, Gemini HOLD at c56f5e5c). Not pending:
+        # no child was started for this post, so nothing would ever replace it.
+        _report_verdict(row_id, "unreachable")
         return
     try:
         body = dict(request)
@@ -1206,14 +1327,20 @@ def _spawn_shadow_child(request):
         "close_fds": True,
     }
     if os.name == "nt":
-        kwargs["creationflags"] = (
-            subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
-        )
+        tries = [dict(kwargs, creationflags=flags) for flags in _shadow_child_creationflags()]
     else:
-        kwargs["start_new_session"] = True
-    try:
-        proc = subprocess.Popen(argv, **kwargs)
-    except Exception:
+        tries = [dict(kwargs, start_new_session=True)]
+    # Pending before the child exists: the child stores its answer only over
+    # this word, so the order is what keeps a fast answer from being lost.
+    _begin_verdict(row_id)
+    proc = None
+    for each in tries:
+        try:
+            proc = subprocess.Popen(argv, **each)
+            break
+        except Exception:
+            continue
+    if proc is None:
         _release_shadow_lock(nonce)
         _report_verdict(row_id, "unavailable")
         return
@@ -1231,24 +1358,37 @@ def _spawn_shadow_child(request):
         _report_verdict(row_id, "unavailable")
         return
     verdict = _read_child_verdict(proc)
-    _report_verdict(row_id, verdict)
+    if verdict is None:
+        _report_pending()
+        return
+    _report_child_verdict(row_id, verdict)
 
 
-def _shadow_child_main():
-    """Read one shadow request from stdin, mint, call, write one verdict, exit.
+def _shadow_child_main(stdin=None, stdout=None):
+    """Read one shadow request from stdin, mint, call, record and write one verdict, exit.
 
     The https guard runs before either mint. A payload_sha256 that is not
     exactly 64 lowercase hex characters is refused before a mint and before
     a post: nothing is spawned, nothing is posted, and the refusal is one
-    line on stderr. The referee's verdict is one line on stdout for the
-    parent. The token must not reach stdout, stderr, or a file. The
-    single-flight lock is released on the way out, and only when this child
-    still owns it.
+    line on stderr. The token must not reach stdout, stderr, or a file.
+
+    THE CHILD RECORDS ITS OWN ANSWER. The parent waits two seconds and a
+    mint can take thirty, so the parent has usually said pending and exited
+    by the time this child knows anything. The answer is stored for the row
+    first, by _settle_verdict, which writes only over the pending line this
+    check's parent left, so a newer verdict for the same row stands. Then it
+    is one line on stdout for a parent that may still be listening; a parent
+    that has gone makes that write fail, which changes nothing. A check
+    that could not be made is "unavailable", never pending. The
+    single-flight lock is released next, and only when this child still
+    owns it, and the fleet copy is written last, after the lock, because it
+    may go over the network and is not a mint.
     """
     nonce = None
+    row_id = None
     verdict = "unavailable"
     try:
-        raw = sys.stdin.buffer.read(_SHADOW_BODY_MAX + 1)
+        raw = (stdin if stdin is not None else sys.stdin.buffer).read(_SHADOW_BODY_MAX + 1)
         if not raw or len(raw) > _SHADOW_BODY_MAX:
             return
         req = json.loads(raw.decode("utf-8"))
@@ -1256,6 +1396,9 @@ def _shadow_child_main():
             candidate = req.get("lock")
             if isinstance(candidate, str):
                 nonce = candidate
+            candidate = req.get("row_id")
+            if isinstance(candidate, str) and candidate:
+                row_id = candidate
         if not isinstance(req, dict):
             return
         payload_sha256 = req.get("payload_sha256")
@@ -1264,9 +1407,8 @@ def _shadow_child_main():
             return
         referee = req.get("referee")
         source_tag = req.get("source_tag")
-        row_id = req.get("row_id")
         if (not isinstance(referee, str) or not isinstance(source_tag, str)
-                or not isinstance(row_id, str)):
+                or row_id is None):
             return
         referee = referee.strip().rstrip("/")
         if not _referee_is_https(referee):
@@ -1276,16 +1418,30 @@ def _shadow_child_main():
         if not token:
             return
         deadline = time.monotonic() + _SHADOW_TIMEOUT_S
-        verdict = _shadow_post(
-            referee, source_tag, row_id, deadline, token, payload_sha256)
+        # A referee answer is judged as one here, so a reserved word from the
+        # referee, "unavailable" included, is unreachable and not this file's own.
+        verdict = _verdict_for_caller(_shadow_post(
+            referee, source_tag, row_id, deadline, token, payload_sha256))
     except Exception:
         verdict = "unavailable"
     finally:
+        verdict = _child_word(verdict)
+        settled = False
+        if row_id is not None:
+            try:
+                settled = _settle_verdict(row_id, verdict)
+            except Exception:
+                settled = False
         try:
-            _write_child_verdict(verdict)
+            _write_child_verdict(verdict, stdout)
         except Exception:
             pass
         _release_shadow_lock(nonce)
+        if settled:
+            try:
+                _store_verdict_fleet(row_id, verdict)
+            except (Exception, SystemExit):
+                pass
 
 
 def _append_body_rejected(body):

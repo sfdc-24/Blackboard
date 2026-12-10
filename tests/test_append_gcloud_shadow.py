@@ -4,14 +4,15 @@ GOV_CALLER_GCLOUD=1, and only that value, mints the caller identity with
 gcloud when the metadata server is unavailable. After the exact Row_ID
 read-back confirms the row, a child mints and performs the shift call.
 The parent reads one verdict line if it arrives within the shadow bound,
-and otherwise prints unreachable without waiting for the child to exit.
-The row is already confirmed before the child starts. A refusal is a line,
+and otherwise prints pending without waiting for the child to exit. The
+child then records its own answer for the row. The row is already
+confirmed before the child starts. A refusal is a line,
 not a held post. An ok=false body, a missed
 read-back, or an exception starts no child. The child reads the request
-on stdin, mints, performs the existing 2s shift call, writes one verdict
-line, and exits. A temp-dir lock younger than 30s skips that spawn; an
-older lock is replaced. The mint itself times out at 15s. Flag off spawns
-no child and does not call gcloud.
+on stdin, mints, performs the existing 2s shift call, records and writes
+one verdict, and exits. A temp-dir lock younger than 60s skips that spawn
+and says unreachable; an older lock is replaced. The mint itself times out
+at 45s. Flag off spawns no child and does not call gcloud.
 
 An http referee is refused before a child is started and before any mint.
 
@@ -60,6 +61,23 @@ MAX_PARENT_S = 4.0
 CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 DETACHED_PROCESS = 0x00000008
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
+
+def _raw_record(row_id):
+    """The row's verdict file as it stands, pending included, or None."""
+    try:
+        with open(append_mod._verdict_path(row_id), "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def _drop_record(row_id):
+    try:
+        os.unlink(append_mod._verdict_path(row_id))
+    except OSError:
+        pass
 
 SHIM = r'''
 import json
@@ -119,8 +137,11 @@ class _GcloudAppend(unittest.TestCase):
                 "GOV_INSTANCE_TAG", "GOV_REFEREE_URL",
                 "BOARD_SPILL_URI", "FAKE_GCLOUD_DIR", "PATH",
                 "GOV_HOOK", "GOV_HOOK_CONFIG", "CLUTCH_REFEREE_URL",
+                "BOARD_VERDICT_URI",
             )
         }
+        # The fleet copy goes to the spill dir below and nowhere real.
+        os.environ.pop("BOARD_VERDICT_URI", None)
         # A real ~/.clutch/board-hook.json or launcher env must not reach the stub runs.
         os.environ.pop("GOV_HOOK", None)
         os.environ.pop("CLUTCH_REFEREE_URL", None)
@@ -150,6 +171,9 @@ class _GcloudAppend(unittest.TestCase):
             os.unlink(self._lock)
         except OSError:
             pass
+        # A real child is a separate process and writes the row's record in
+        # the real temp dir, so these cases read it there and clear it.
+        _drop_record(ROW_ID)
         fd, self.row_path = tempfile.mkstemp(suffix=".json")
         os.close(fd)
         Path(self.row_path).write_text(json.dumps({
@@ -190,7 +214,6 @@ class _GcloudAppend(unittest.TestCase):
                 "creationflags": kwargs.get("creationflags", 0),
                 "written": bytearray(),
             }
-            self.calls.append(snap)
             kwargs = dict(kwargs)
             # Production asks for DEVNULL. Swap in files only so a token the
             # child prints is observable. The assertion is on the requested
@@ -204,6 +227,9 @@ class _GcloudAppend(unittest.TestCase):
                 self._files.append(handle)
                 kwargs["stderr"] = handle
             proc = real_popen(argv, *args, **kwargs)
+            # Recorded once it started: a spawn the OS refused (a job that
+            # forbids breakaway) is retried with other flags, not a child.
+            self.calls.append(snap)
             snap["proc"] = proc
             if proc.stdin is not None:
                 raw_write = proc.stdin.write
@@ -257,6 +283,7 @@ class _GcloudAppend(unittest.TestCase):
             os.unlink(self._lock)
         except OSError:
             pass
+        _drop_record(ROW_ID)
         self.spill.cleanup()
         self.work.cleanup()
 
@@ -343,7 +370,11 @@ class _GcloudAppend(unittest.TestCase):
         self.assertLess(elapsed, MAX_PARENT_S)
         self.assertLess(elapsed, SLEEP_S)
         self.assertIn(b"READ-BACK OK", out)
-        self.assertIn(b"shadow-check verdict=unreachable\n", err)
+        # The mint outlasts the parent's wait: the parent says pending, not
+        # unreachable, and the record says the same until the child answers.
+        self.assertIn(b"shadow-check verdict=pending\n", err)
+        self.assertNotIn(b"verdict=unreachable", err)
+        self.assertEqual("row_id=%s verdict=pending" % ROW_ID, _raw_record(ROW_ID))
         self.assertEqual(1, len(self.calls))
         call = self.calls[0]
         child_argv = call["argv"]
@@ -357,8 +388,12 @@ class _GcloudAppend(unittest.TestCase):
         self.assertIs(call["shell"], False)
         if os.name == "nt":
             flags = call["creationflags"]
+            # Breakaway is asked for first; a runner whose job forbids it
+            # gets the plain flags on the second try. Either way, no
+            # DETACHED_PROCESS. The exact order is pinned with a stand-in
+            # below, in test_spawn_and_gcloud_creationflags_on_nt.
             self.assertEqual(
-                flags,
+                flags & ~subprocess.CREATE_BREAKAWAY_FROM_JOB,
                 subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
             )
             self.assertEqual(flags & subprocess.DETACHED_PROCESS, 0)
@@ -407,6 +442,15 @@ class _GcloudAppend(unittest.TestCase):
             gcloud_argv[1:],
         )
         self.assertNotIn(TOKEN, json.dumps(gcloud_argv))
+        # The child, a real separate process, recorded its own final word
+        # after the parent had returned. The mint worked; the referee at
+        # port 9 refuses the connection, so the check could not be made.
+        # That is unavailable, and never still pending.
+        final = _raw_record(ROW_ID)
+        self.assertEqual("row_id=%s verdict=unavailable" % ROW_ID, final)
+        self.assertEqual(
+            "row_id=%s verdict=unavailable" % ROW_ID, append_mod._fleet_record(ROW_ID))
+        self.assertNotIn(TOKEN, final)
         self._close_captures()
         child_err = (self.record / "child-stderr").read_bytes()
         self.assertNotIn(STDERR_MARKER.encode("utf-8"), child_err)
@@ -450,9 +494,26 @@ class _GcloudAppend(unittest.TestCase):
         self.assertFalse((self.record / "started").exists())
         self.assertEqual(b"live", Path(self._lock).read_bytes())
         # A skipped spawn is said, never silent: Gemini HOLD on Blackboard 520 at c56f5e5c.
+        # And never pending: no child was started for this post, so nothing would ever answer it.
         self.assertEqual(b"shadow-check verdict=unreachable\n", err)
+        self.assertEqual("row_id=%s verdict=unreachable" % ROW_ID, _raw_record(ROW_ID))
         self.assertIn(b"READ-BACK OK", out)
         self.assert_token_absent(out, err)
+
+    def test_a_lock_younger_than_a_slow_mint_is_still_live(self):
+        # Measured: a mint takes up to 30s here. A lock that went stale at 30s
+        # let a second mint start beside one still in flight.
+        os.environ["GOV_CALLER_GCLOUD"] = "1"
+        os.environ["GOV_REFEREE_URL"] = REFEREE
+        fd = os.open(self._lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.write(fd, b"live")
+        os.close(fd)
+        young = time.time() - 40
+        os.utime(self._lock, (young, young))
+        _elapsed, _returned, _out, err = self._run()
+        self.assertEqual([], self.calls)
+        self.assertEqual(b"live", Path(self._lock).read_bytes())
+        self.assertEqual(b"shadow-check verdict=unreachable\n", err)
 
     def test_stale_lock_is_taken_over(self):
         os.environ["GOV_CALLER_GCLOUD"] = "1"
@@ -460,7 +521,7 @@ class _GcloudAppend(unittest.TestCase):
         fd = os.open(self._lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.write(fd, b"stale")
         os.close(fd)
-        stale_at = time.time() - 31
+        stale_at = time.time() - (append_mod._GCLOUD_SHADOW_LOCK_S + 1)
         os.utime(self._lock, (stale_at, stale_at))
         elapsed, _returned, out, err = self._run()
         self.assertLess(elapsed, MAX_PARENT_S)
@@ -470,11 +531,18 @@ class _GcloudAppend(unittest.TestCase):
         self.assertGreater(os.path.getmtime(self._lock), stale_at + 30)
         self.assertNotIn(TOKEN.encode("utf-8"), Path(self._lock).read_bytes())
         self.assertIn(b"READ-BACK OK", out)
-        self.assertIn(b"shadow-check verdict=unreachable\n", err)
+        self.assertIn(b"shadow-check verdict=pending\n", err)
         self.assert_token_absent(out, err)
         self._stop(self.calls[0]["proc"])
 
-    def test_mint_timeout_is_15_seconds(self):
+    def test_the_lock_outlasts_a_whole_child(self):
+        # Metadata probe, mint, and shift call, each at its own cap. A lock that
+        # goes stale before those are spent lets a second child start.
+        self.assertGreater(
+            append_mod._GCLOUD_SHADOW_LOCK_S,
+            append_mod._GCLOUD_MINT_TIMEOUT_S + 2 * append_mod._SHADOW_TIMEOUT_S + 5)
+
+    def test_mint_timeout_is_45_seconds(self):
         os.environ["GOV_CALLER_GCLOUD"] = "1"
         seen = {}
 
@@ -491,8 +559,9 @@ class _GcloudAppend(unittest.TestCase):
         with mock.patch.object(append_mod.subprocess, "run", fake_run):
             token = append_mod._mint_id_token_gcloud(REFEREE)
         self.assertEqual(TOKEN, token)
-        self.assertEqual(15, append_mod._GCLOUD_MINT_TIMEOUT_S)
-        self.assertEqual(15, seen["kwargs"]["timeout"])
+        # Measured on a Windows laptop: 8 to 30 seconds a mint. 15 cut many off.
+        self.assertEqual(45, append_mod._GCLOUD_MINT_TIMEOUT_S)
+        self.assertEqual(45, seen["kwargs"]["timeout"])
         self.assertIs(seen["kwargs"]["shell"], False)
         self.assertIs(seen["kwargs"]["stderr"], subprocess.DEVNULL)
         self.assertIs(seen["kwargs"]["stdin"], subprocess.DEVNULL)
@@ -546,6 +615,10 @@ class _GcloudAppend(unittest.TestCase):
                 mock.patch.object(
                     append_mod.subprocess, "DETACHED_PROCESS", DETACHED_PROCESS, create=True,
                 ), \
+                mock.patch.object(
+                    append_mod.subprocess, "CREATE_BREAKAWAY_FROM_JOB",
+                    CREATE_BREAKAWAY_FROM_JOB, create=True,
+                ), \
                 mock.patch.object(append_mod.subprocess, "Popen", fake_popen), \
                 mock.patch.object(append_mod.subprocess, "run", fake_run):
             append_mod._spawn_shadow_child({
@@ -555,14 +628,17 @@ class _GcloudAppend(unittest.TestCase):
             })
             token = append_mod._mint_id_token_gcloud(REFEREE)
         flags = captured["kwargs"]["creationflags"]
-        self.assertEqual(flags, CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        # Out of the parent's job, so a job that kills its processes when it
+        # closes does not take the child (and its unrecorded answer) with it.
+        self.assertEqual(
+            flags, CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)
         self.assertEqual(flags & DETACHED_PROCESS, 0)
         self.assertNotIn("start_new_session", captured["kwargs"])
         self.assertIs(captured["kwargs"]["shell"], False)
         self.assertIs(captured["kwargs"]["stdout"], subprocess.PIPE)
         self.assertIs(captured["kwargs"]["stderr"], subprocess.DEVNULL)
         self.assertEqual(TOKEN, token)
-        self.assertEqual(15, captured["run_kwargs"]["timeout"])
+        self.assertEqual(45, captured["run_kwargs"]["timeout"])
         self.assertEqual(CREATE_NO_WINDOW, captured["run_kwargs"]["creationflags"])
         self.assertEqual(
             captured["run_kwargs"]["creationflags"] & DETACHED_PROCESS, 0,
@@ -572,6 +648,56 @@ class _GcloudAppend(unittest.TestCase):
         self.assertNotIn(TOKEN, json.dumps(captured["run_argv"]))
         self.assertTrue(os.path.isfile(self._lock))
         self.assertNotIn(TOKEN.encode("utf-8"), Path(self._lock).read_bytes())
+
+    def test_a_job_that_forbids_breakaway_still_gets_its_child(self):
+        # Windows refuses CREATE_BREAKAWAY_FROM_JOB inside a job that does not
+        # allow it. The check must not be lost to that: the plain flags follow.
+        tried = []
+
+        class _Stdin:
+            def write(self, data):
+                return len(data)
+
+            def flush(self):
+                return None
+
+            def close(self):
+                return None
+
+        class _Proc:
+            stdin = _Stdin()
+
+        def fake_popen(argv, **kwargs):
+            tried.append(kwargs["creationflags"])
+            if kwargs["creationflags"] & CREATE_BREAKAWAY_FROM_JOB:
+                raise PermissionError(13, "Access is denied")
+            return _Proc()
+
+        err = io.StringIO()
+        with mock.patch.object(append_mod.os, "name", "nt"), \
+                mock.patch.object(
+                    append_mod.subprocess, "CREATE_NO_WINDOW", CREATE_NO_WINDOW, create=True,
+                ), \
+                mock.patch.object(
+                    append_mod.subprocess, "CREATE_NEW_PROCESS_GROUP",
+                    CREATE_NEW_PROCESS_GROUP, create=True,
+                ), \
+                mock.patch.object(
+                    append_mod.subprocess, "CREATE_BREAKAWAY_FROM_JOB",
+                    CREATE_BREAKAWAY_FROM_JOB, create=True,
+                ), \
+                mock.patch.object(append_mod.subprocess, "Popen", fake_popen), \
+                redirect_stderr(err):
+            append_mod._spawn_shadow_child({
+                "referee": REFEREE,
+                "source_tag": SOURCE,
+                "row_id": ROW_ID,
+                "payload_sha256": "ab" * 32,
+            })
+        base = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        self.assertEqual([base | CREATE_BREAKAWAY_FROM_JOB, base], tried)
+        # The child started, so the lock is still its own and not released.
+        self.assertTrue(os.path.isfile(self._lock))
 
     def test_windows_prefix_prefers_gcloud_cmd_over_sdk_python(self):
         root = Path(self.work.name) / "sdk" / "bin"
@@ -700,7 +826,7 @@ class _GcloudAppend(unittest.TestCase):
         append_mod.read_rows = read_rows
         elapsed, _returned, out, err = self._run()
         self.assertLess(elapsed, MAX_PARENT_S)
-        self.assertIn(b"shadow-check verdict=unreachable\n", err)
+        self.assertIn(b"shadow-check verdict=pending\n", err)
         self.assertEqual(2, reads["n"])
         self.assertEqual(1, len(self.calls))
         self.assertEqual(
