@@ -258,8 +258,15 @@ def main(argv=None) -> int:
         return 2
     items = check_handoffs(rows, now, a.hours, a.receiver)
     sent = []
-    if a.sent_log and os.path.exists(a.sent_log):
-        sent = read_sent(a.sent_log)
+    if a.sent_log:
+        # Codex HOLD on 290ff7cb: a named log that is missing or unreadable is not an empty log. Reading it as empty
+        # passes with "0 posts logged" and hides any post that was never read back, so it fails closed instead.
+        try:
+            sent = read_sent(a.sent_log)
+        except (OSError, UnicodeDecodeError) as exc:
+            print("SENT LOG UNREADABLE (%s: %s): a log that cannot be read proves nothing; fix the path, do not "
+                  "read it as empty" % (type(exc).__name__, a.sent_log))
+            return 2
     missing = check_sent(sent, rows, now, a.hours) if a.sent_log else []
     unanswered = [i for i in items if i["state"] == "UNANSWERED"]
     late = [i for i in items if i["state"] == "LATE"]
