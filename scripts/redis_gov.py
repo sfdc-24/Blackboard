@@ -96,7 +96,9 @@ PROTECTED = ("v1:bus:", "v1:agent:", "v1:conf:", "v1:synth:", "probe:", "gov:",
              "conf:calls", "conf:call:", "conf:callturns:", "conf:callcode:", "conf:spoken:")
 FORWARD_ONLY = ("fleet:cursor:",)
 
-OPS_READ = ("get", "hgetall", "xrange")
+# hget reads one hash field whole. hgetall still quotes every field at PREVIEW_CHARS.
+# The whole value stays inside the key's existing value_cap; a longer field is refused.
+OPS_READ = ("get", "hgetall", "hget", "xrange")
 # hput: REPLACE a whole hash from one b64 JSON object {field: string}, in one transaction with one
 # audit entry. Mr. Salam, 2026-10-08 18:05Z, directly: "keep the repo copy, Redis as the live copy" -
 # for the milestone chart Grok assembles: ten hashes of up to ~11 fields would otherwise be ~110
@@ -148,7 +150,7 @@ ROLE_LANE_MEMBERS = {"event": _LANE_TOKEN, "ref": _LANE_ID, "thread": _LANE_ID, 
                      "parent": _LANE_ID, "sha": _LANE_SHA}
 
 # Generation audit. Off unless REDIS_GOV_VERIFY is explicitly on, so a deploy of this module does
-# not answer haudit and does not change get, hgetall, xrange, or any write. The op compares
+# not answer haudit and does not change get, hgetall, hget, xrange, or any write. The op compares
 # SHA-256 and byte length of a canonical UTF-8 hash payload. It does not return the payload.
 VERIFY_OP = "haudit"
 VERIFY_FLAG = "REDIS_GOV_VERIFY"
@@ -231,6 +233,26 @@ def preview(value) -> str:
         return ""
     text = str(value).replace("\r", " ").replace("\n", " ").replace("|", "/")
     return text if len(text) <= PREVIEW_CHARS else text[:PREVIEW_CHARS] + "..."
+
+
+def _whole_text(value, cap: int) -> str:
+    """One stored hash field as UTF-8 text, or Refused when it may not be returned.
+
+    `cap` is the key's value_cap. A longer field is refused and is not part of the answer.
+    Bytes that are not UTF-8 are refused. This is not a preview: it does not cut the text,
+    and it does not rewrite a newline or a pipe."""
+    if isinstance(value, bytes):
+        raw = value
+        try:
+            text = value.decode("utf-8")
+        except UnicodeDecodeError:
+            raise Refused("the value is not UTF-8")
+    else:
+        text = str(value)
+        raw = text.encode("utf-8")
+    if len(raw) > cap:
+        raise Refused("the value is over %d bytes" % cap)
+    return text
 
 
 # ------------------------------------------------------------------------------------------- the ACL
@@ -541,7 +563,9 @@ def execute(conn, acl: dict, raw_tag: str, via: str, op: str, key: str, field: s
 
     generation, correlation and head are read only by haudit. Other ops ignore them.
     after is read only by xrange; on any other op it is refused, so a caller cannot believe it paged.
-    claimed_author and request_id are recorded in the audit entry and change nothing else (said())."""
+    claimed_author and request_id are recorded in the audit entry and change nothing else (said()).
+
+    hget reads one hash field whole, within the key's value_cap. hgetall still quotes each field."""
     who = principal(acl, raw_tag)
     stated = {}                             # what said() allows; empty until it has, so a bad one is not recorded
     op = (op or "").strip().lower()
@@ -571,6 +595,8 @@ def execute(conn, acl: dict, raw_tag: str, via: str, op: str, key: str, field: s
             value = role_lane_entry(value)
         if op == "hset" and not field:
             raise Refused("hset needs field=")
+        if op == "hget" and not field:
+            raise Refused("hget needs field=")
         if op == "hput":
             if field:
                 raise Refused("hput replaces the whole hash; it takes no field=")
@@ -579,7 +605,7 @@ def execute(conn, acl: dict, raw_tag: str, via: str, op: str, key: str, field: s
             return _audit_generation(conn, acl, who, raw_tag, via, key, field, raw_value, enc,
                                      echoed_generation, echoed_correlation, (head or "").strip(), now)
         if op in OPS_READ or op in OPS_WAIT:
-            return _read(conn, acl, who, raw_tag, via, op, key, count, now, after, stated)
+            return _read(conn, acl, who, raw_tag, via, op, key, count, now, after, stated, field)
         return _write(conn, acl, who, raw_tag, via, op, key, field, value, now, stated)
     except Refused as why:
         try:
@@ -741,7 +767,7 @@ def wait_ms(connect_seconds=None):
     return block if block >= WAIT_MIN_MS else None
 
 
-def _read(conn, acl, who, raw_tag, via, op, key, count, now, after="", stated=None) -> dict:
+def _read(conn, acl, who, raw_tag, via, op, key, count, now, after="", stated=None, field="") -> dict:
     if op == "xwait":
         n = max(1, min(int(count or WAIT_MAX_COUNT), WAIT_MAX_COUNT))
         found = conn.xread({key: after}, count=n, block=wait_ms()) or []   # never None: checked above
@@ -755,6 +781,18 @@ def _read(conn, acl, who, raw_tag, via, op, key, count, now, after="", stated=No
     if op == "get":
         value = conn.get(key)
         out = {"ok": True, "op": op, "key": key, "found": value is not None, "value": preview(value)}
+    elif op == "hget":
+        # Length before the value is copied out. The cap is the one a write already uses. A field
+        # over it is refused and is not part of the answer. hgetall stays a preview.
+        cap = value_cap(acl, key)
+        if conn.hstrlen(key, field) > cap:
+            raise Refused("the value is over %d bytes" % cap)
+        value = conn.hget(key, field)
+        if value is None:
+            out = {"ok": True, "op": op, "key": key, "field": field, "found": False, "value": ""}
+        else:
+            out = {"ok": True, "op": op, "key": key, "field": field, "found": True,
+                   "value": _whole_text(value, cap)}
     elif op == "hgetall":
         found = conn.hgetall(key) or {}
         items = sorted(found.items())[:MAX_HASH_FIELDS]
@@ -782,7 +820,9 @@ def _read(conn, acl, who, raw_tag, via, op, key, count, now, after="", stated=No
         out = {"ok": True, "op": op, "key": key, "entries": len(entries),
                "value": [entry_view(i, f) for i, f in reversed(entries)]}
     # A read is audited too - "who looked at what" is half of governance - but cheaply: no value.
-    _audit_alone(conn, audit_fields(acl, who, raw_tag, via, op, key, "", True, "", now=now, stated=stated))
+    # hget records which field was read. Every other read still records no field.
+    _audit_alone(conn, audit_fields(acl, who, raw_tag, via, op, key, field if op == "hget" else "",
+                                    True, "", now=now, stated=stated))
     out["audit"] = "ok"
     return out
 
@@ -1760,6 +1800,10 @@ def board_safe(result: dict) -> dict:
     if result["op"] == "xrange" and key.startswith("fleet:inbox:") and isinstance(value, list):
         out["value"] = [dict(e, text=WITHHELD) if isinstance(e, dict) and e.get("by") == CALL_BRIDGE_BY else e
                         for e in value]
+        return out
+    if result["op"] == "hget":
+        # The private answer is the whole field. A public row still quotes PREVIEW_CHARS, as get does.
+        out["value"] = preview(value)
         return out
     return result                                   # nothing of his here: the answer as it is
 
