@@ -19,6 +19,6 @@
     "ws": "^8.18.0"
   },
   "optionalDependencies": {
-    "@zoom/rtms": "^1.0.0"
+    "@zoom/rtms": "^1.2.0"
   }
 }
